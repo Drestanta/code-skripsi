@@ -1,16 +1,20 @@
+import csv
 import json
 import os
+import random
+import shutil
 import time
+import joblib
 import numpy as np
+from scipy.stats import chi2
+from sklearn.datasets import fetch_lfw_people, get_data_home
 from sklearn.metrics import accuracy_score, precision_recall_fscore_support
 from sklearn.svm import SVC
-from scipy.stats import chi2
 
 from core.consensus_engine import hitung_jarak_cosine
 from core.embedding_extractor import (
     ekstrak_deepface_model,
     ekstrak_insightface,
-    inisialisasi_insightface,
 )
 from core.occlusion_detector import deteksi_oklusi_anatomis
 from core.preprocessor import (
@@ -22,20 +26,110 @@ from core.preprocessor import (
 MODELS = ["InsightFace", "ArcFace", "Facenet512"]
 
 
+def siapkan_dataset_lfw(target_dir="data/lfw_200", seed=42):
+    """
+    Mengunduh dataset LFW melalui scikit-learn (tersimpan di lfw_home/lfw_funneled)
+    lalu menyalin tepat 200 subjek ke target_dir secara hemat RAM:
+    - 100 subjek (min. 7 foto): train_100 (maks. 8 foto), cal_genuine_100 (1 foto), test_genuine_100 (1 foto)
+    - 50 subjek berbeda (min. 1 foto): cal_unknown_50
+    - 50 subjek berbeda (min. 1 foto): test_unknown_50
+    """
+    data_home = get_data_home()
+    lfw_funneled_dir = os.path.join(data_home, "lfw_home", "lfw_funneled")
+
+    if not os.path.isdir(lfw_funneled_dir):
+        # Pemicu unduhan resmi LFW (~233 MB) dengan hanya memuat kelas >=100 foto ke RAM
+        fetch_lfw_people(min_faces_per_person=100, download_if_missing=True)
+
+    if not os.path.isdir(lfw_funneled_dir):
+        raise RuntimeError(f"Direktori LFW tidak ditemukan di: {lfw_funneled_dir}")
+
+    semua_subjek = {}
+    for nama in sorted(os.listdir(lfw_funneled_dir)):
+        folder = os.path.join(lfw_funneled_dir, nama)
+        if not os.path.isdir(folder):
+            continue
+        fotos = [
+            os.path.join(folder, f)
+            for f in sorted(os.listdir(folder))
+            if f.lower().endswith((".jpg", ".jpeg", ".png"))
+        ]
+        if fotos:
+            semua_subjek[nama] = fotos
+
+    rng = random.Random(seed)
+    kandidat_multi = [k for k, v in semua_subjek.items() if len(v) >= 7]
+    if len(kandidat_multi) < 100:
+        kandidat_multi = [k for k, v in semua_subjek.items() if len(v) >= 3]
+    rng.shuffle(kandidat_multi)
+    subjek_100 = kandidat_multi[:100]
+
+    sisa_subjek = [k for k in semua_subjek.keys() if k not in set(subjek_100)]
+    rng.shuffle(sisa_subjek)
+    subjek_cal_50 = sisa_subjek[:50]
+    subjek_test_50 = sisa_subjek[50:100]
+
+    if os.path.exists(target_dir):
+        shutil.rmtree(target_dir)
+
+    subdirs = ["train_100", "cal_genuine_100", "test_genuine_100", "cal_unknown_50", "test_unknown_50"]
+    for sd in subdirs:
+        os.makedirs(os.path.join(target_dir, sd), exist_ok=True)
+
+    total_train, total_cal_gen, total_test_gen = 0, 0, 0
+    for subj in subjek_100:
+        fotos = list(semua_subjek[subj])
+        rng.shuffle(fotos)
+        f_cal = fotos[0]
+        f_test = fotos[1]
+        f_train_list = fotos[2:10]  # maksimal 8 foto per subjek untuk latih SVM
+
+        for dst_sub, files in [
+            ("cal_genuine_100", [f_cal]),
+            ("test_genuine_100", [f_test]),
+            ("train_100", f_train_list),
+        ]:
+            d = os.path.join(target_dir, dst_sub, subj)
+            os.makedirs(d, exist_ok=True)
+            for src in files:
+                shutil.copy2(src, os.path.join(d, os.path.basename(src)))
+
+        total_cal_gen += 1
+        total_test_gen += 1
+        total_train += len(f_train_list)
+
+    for subj in subjek_cal_50:
+        d = os.path.join(target_dir, "cal_unknown_50", subj)
+        os.makedirs(d, exist_ok=True)
+        shutil.copy2(semua_subjek[subj][0], os.path.join(d, os.path.basename(semua_subjek[subj][0])))
+
+    for subj in subjek_test_50:
+        d = os.path.join(target_dir, "test_unknown_50", subj)
+        os.makedirs(d, exist_ok=True)
+        shutil.copy2(semua_subjek[subj][0], os.path.join(d, os.path.basename(semua_subjek[subj][0])))
+
+    manifest = {
+        "total_subjek": 200,
+        "subjek_referensi_latih": len(subjek_100),
+        "citra_train_100": total_train,
+        "citra_cal_genuine_100": total_cal_gen,
+        "citra_test_genuine_100": total_test_gen,
+        "subjek_cal_unknown_50": len(subjek_cal_50),
+        "subjek_test_unknown_50": len(subjek_test_50),
+    }
+    with open(os.path.join(target_dir, "manifest_lfw.json"), "w", encoding="utf-8") as fm:
+        json.dump(manifest, fm, indent=2)
+    return manifest
+
+
 def kalibrasi_eer(skor_genuine, skor_impostor):
-    """
-    Persamaan (2.5) & (2.6): Pemindaian tau in [0.00, 1.00] langkah 0.01
-    untuk mencari titik Equal Error Rate (FAR ~= FRR).
-    """
+    """Persamaan (2.5) & (2.6): Mencari titik temu FAR dan FRR (EER)."""
     gen = np.array(skor_genuine, dtype=np.float64)
     imp = np.array(skor_impostor, dtype=np.float64)
     if len(gen) == 0 or len(imp) == 0:
         return 0.50, 0.0
 
-    best_tau = 0.50
-    best_diff = float("inf")
-    best_eer = 1.0
-
+    best_tau, best_diff, best_eer = 0.50, float("inf"), 1.0
     for tau in np.arange(0.00, 1.01, 0.01):
         far = float(np.mean(imp <= tau))
         frr = float(np.mean(gen > tau))
@@ -44,7 +138,6 @@ def kalibrasi_eer(skor_genuine, skor_impostor):
             best_diff = diff
             best_tau = float(round(tau, 2))
             best_eer = (far + frr) / 2.0
-
     return best_tau, round(best_eer, 4)
 
 
@@ -54,7 +147,7 @@ def hitung_metrik_multikelas(y_true, y_pred):
     p_mac, r_mac, f1_mac, _ = precision_recall_fscore_support(
         y_true, y_pred, average="macro", zero_division=0
     )
-    p_mic, r_mic, f1_mic, _ = precision_recall_fscore_support(
+    _, _, f1_mic, _ = precision_recall_fscore_support(
         y_true, y_pred, average="micro", zero_division=0
     )
     return {
@@ -67,7 +160,7 @@ def hitung_metrik_multikelas(y_true, y_pred):
 
 
 def uji_mcnemar_berpasangan(benar_a, benar_b, jumlah_pasangan=3):
-    """Persamaan (2.11): Uji McNemar koreksi kontinuitas + koreksi Bonferroni."""
+    """Persamaan (2.11): Uji McNemar koreksi kontinuitas + Bonferroni alpha'=0.0167."""
     a_arr = np.array(benar_a, dtype=bool)
     b_arr = np.array(benar_b, dtype=bool)
     b_val = int(np.sum(a_arr & (~b_arr)))
@@ -89,7 +182,7 @@ def uji_mcnemar_berpasangan(benar_a, benar_b, jumlah_pasangan=3):
 
 
 def hitung_rekomendasi_komposit(f1_dict, waktu_dict, w_list=(0.7, 0.5, 0.9)):
-    """Persamaan (2.10): Skor Komposit Ternormalisasi S = w*F1_norm + (1-w)*(1 - t_norm)."""
+    """Persamaan (2.10): Skor Komposit S = w*F1_norm + (1-w)*(1 - t_norm)."""
     f1_vals = list(f1_dict.values())
     t_vals = list(waktu_dict.values())
     f1_min, f1_max = min(f1_vals), max(f1_vals)
@@ -109,7 +202,6 @@ def hitung_rekomendasi_komposit(f1_dict, waktu_dict, w_list=(0.7, 0.5, 0.9)):
 
 
 def _ekstrak_satu_citra(path_foto, app_insight, ulang_waktu=3):
-    """Menjalankan prapemrosesan seragam dan mengukur waktu per tahap (warm-up dibuang)."""
     img_bgr, _ = perbaiki_orientasi_dan_resize(path_foto, is_mirror=False)
     img_bgr = perbaiki_iluminasi_adaptif(img_bgr)
     crop_bgr, _, backend, t_det, valid = deteksi_dan_selaraskan_wajah(img_bgr, app_insight)
@@ -117,8 +209,7 @@ def _ekstrak_satu_citra(path_foto, app_insight, ulang_waktu=3):
         return None
 
     is_oklusi, status_oklusi, _ = deteksi_oklusi_anatomis(crop_bgr)
-    vektor = {}
-    t_eks = {}
+    vektor, t_eks = {}, {}
 
     for model_name in MODELS:
         durasi_list = []
@@ -143,13 +234,24 @@ def _ekstrak_satu_citra(path_foto, app_insight, ulang_waktu=3):
     }
 
 
-def jalankan_evaluasi_lfw(lfw_root, app_insight):
-    """
-    Jalur 1 (LFW):
-    lfw_root/train_100/<subjek>/*.jpg
-    lfw_root/cal_genuine_100/<subjek>/*.jpg & lfw_root/cal_unknown_50/<subjek>/*.jpg
-    lfw_root/test_genuine_100/<subjek>/*.jpg & lfw_root/test_unknown_50/<subjek>/*.jpg
-    """
+def _skor_ketidakpastian_svm(clf, vec, pakai_probabilitas):
+    if pakai_probabilitas:
+        probs = clf.predict_proba([vec])[0]
+        idx = int(np.argmax(probs))
+        return clf.classes_[idx], 1.0 - float(probs[idx])
+    margins = clf.decision_function([vec])[0]
+    idx = int(np.argmax(margins))
+    prob_approx = 1.0 / (1.0 + float(np.exp(-margins[idx])))
+    return clf.classes_[idx], 1.0 - prob_approx
+
+
+def jalankan_evaluasi_lfw(
+    lfw_root="data/lfw_200",
+    app_insight=None,
+    output_json_path="data/hasil_evaluasi_lfw.json",
+    model_dir="data/models_lfw",
+):
+    """Jalur 1 (LFW): Latih SVM 100 subjek, kalibrasi EER 50 subjek, uji 50 subjek tak terlatih."""
     def muat_folder(subpath):
         full = os.path.join(lfw_root, subpath)
         data = []
@@ -162,7 +264,7 @@ def jalankan_evaluasi_lfw(lfw_root, app_insight):
             for fn in sorted(os.listdir(subj_dir)):
                 if fn.lower().endswith((".jpg", ".jpeg", ".png")):
                     res = _ekstrak_satu_citra(os.path.join(subj_dir, fn), app_insight, ulang_waktu=1)
-                    if res is not None:
+                    if res is not None and all(res["vektor"].get(m) is not None for m in MODELS):
                         data.append({"label": subj, **res})
         return data
 
@@ -173,51 +275,250 @@ def jalankan_evaluasi_lfw(lfw_root, app_insight):
     test_unk = muat_folder("test_unknown_50")
 
     if not train_data or not test_gen or not test_unk:
-        return {"status": "Data LFW belum lengkap di folder yang ditentukan."}
+        return {"status": "Data LFW di folder belum lengkap. Jalankan penyiapan dataset LFW terlebih dahulu."}
+
+    os.makedirs(model_dir, exist_ok=True)
+    _, counts = np.unique([d["label"] for d in train_data], return_counts=True)
+    pakai_prob = bool(np.min(counts) >= 5)
 
     laporan_lfw = {}
     for m in MODELS:
         X_train = np.array([d["vektor"][m] for d in train_data])
         y_train = [d["label"] for d in train_data]
 
-        clf = SVC(kernel="linear", probability=True, random_state=42)
+        clf = SVC(kernel="linear", probability=pakai_prob, random_state=42)
         t0 = time.perf_counter()
         clf.fit(X_train, y_train)
         t_train_ms = (time.perf_counter() - t0) * 1000.0
+        joblib.dump(clf, os.path.join(model_dir, f"svm_lfw_{m}.pkl"))
 
-        # Kalibrasi tau* memakai skor ketidakyakinan (1 - max_prob)
-        gen_scores = [1.0 - float(np.max(clf.predict_proba([d["vektor"][m]])[0])) for d in cal_gen] if cal_gen else [0.1]
-        imp_scores = [1.0 - float(np.max(clf.predict_proba([d["vektor"][m]])[0])) for d in cal_unk] if cal_unk else [0.9]
+        gen_scores = [_skor_ketidakpastian_svm(clf, d["vektor"][m], pakai_prob)[1] for d in cal_gen]
+        imp_scores = [_skor_ketidakpastian_svm(clf, d["vektor"][m], pakai_prob)[1] for d in cal_unk]
         tau_star, eer = kalibrasi_eer(gen_scores, imp_scores)
 
-        # Evaluasi Akhir (100 subjek terdaftar + 50 subjek tak terlatih)
         y_true, y_pred, waktu_uji = [], [], []
-        for d in test_gen + test_unk:
-            is_known = d in test_gen
+        for idx_i, d in enumerate(test_gen + test_unk):
+            is_known = idx_i < len(test_gen)
             y_true.append(d["label"] if is_known else "Tidak Dikenali")
 
             t_m0 = time.perf_counter()
-            probs = clf.predict_proba([d["vektor"][m]])[0]
-            best_idx = int(np.argmax(probs))
-            score = 1.0 - float(probs[best_idx])
-            pred_label = clf.classes_[best_idx] if score <= tau_star else "Tidak Dikenali"
+            kandidat, score = _skor_ketidakpastian_svm(clf, d["vektor"][m], pakai_prob)
+            pred_label = kandidat if score <= tau_star else "Tidak Dikenali"
             t_match = (time.perf_counter() - t_m0) * 1000.0
 
             y_pred.append(pred_label)
             waktu_uji.append(d["t_deteksi_ms"] + d["t_ekstraksi_ms"][m] + t_match)
 
         metrik = hitung_metrik_multikelas(y_true, y_pred)
-        tn_unk = sum(1 for yt, yp in zip(y_true[len(test_gen):], y_pred[len(test_gen):]) if yp == "Tidak Dikenali")
+        tn_unk = sum(1 for yp in y_pred[len(test_gen):] if yp == "Tidak Dikenali")
         penolakan_unk = round((tn_unk / len(test_unk)) * 100, 2)
 
         laporan_lfw[m] = {
             **metrik,
             "tau_eer": tau_star,
             "eer": eer,
-            "penolakan_subjek_tak_terlatih_persen": penolakan_unk,
+            "penolakan_tak_terlatih_persen": penolakan_unk,
             "waktu_latih_svm_ms": round(t_train_ms, 2),
             "rerata_waktu_uji_ms": round(float(np.mean(waktu_uji)), 2),
         }
 
     terbaik_lfw = max(laporan_lfw, key=lambda k: laporan_lfw[k]["f1_makro"])
-    return {"model": laporan_lfw, "model_terbaik_lfw": terbaik_lfw}
+    hasil_final = {
+        "model_terbaik_lfw": terbaik_lfw,
+        "jumlah_sampel": {
+            "train": len(train_data),
+            "cal_genuine": len(cal_gen),
+            "cal_unknown": len(cal_unk),
+            "test_genuine": len(test_gen),
+            "test_unknown": len(test_unk),
+        },
+        "model": laporan_lfw,
+    }
+    os.makedirs(os.path.dirname(output_json_path), exist_ok=True)
+    with open(output_json_path, "w", encoding="utf-8") as fj:
+        json.dump(hasil_final, fj, indent=2)
+    return hasil_final
+
+
+def jalankan_evaluasi_smk(
+    smk_root="data/smk_dataset",
+    app_insight=None,
+    output_json_path="data/hasil_evaluasi.json",
+):
+    """
+    Jalur 2 (Siswa SMK):
+    Struktur folder yang dibaca:
+    - smk_root/referensi/<Siswa-XX>.jpg (30 siswa)
+    - smk_root/metadata_siswa.csv (kolom: kode_subjek, berkacamata [0/1]) [opsional]
+    - smk_root/uji/{normal,redup,backlight,masker,oklusi_tangan,sudut_miring}/<Siswa-XX>_*.jpg
+    """
+    ref_dir = os.path.join(smk_root, "referensi")
+    uji_dir = os.path.join(smk_root, "uji")
+    if not os.path.isdir(ref_dir) or not os.path.isdir(uji_dir):
+        return {"status": f"Folder referensi atau uji di '{smk_root}' tidak ditemukan."}
+
+    # Muat metadata berkacamata (jika tersedia)
+    kacamata_map = {}
+    meta_csv = os.path.join(smk_root, "metadata_siswa.csv")
+    if os.path.exists(meta_csv):
+        with open(meta_csv, "r", encoding="utf-8") as fc:
+            for row in csv.DictReader(fc):
+                kacamata_map[row["kode_subjek"].strip()] = int(row.get("berkacamata", 0))
+
+    # 1. Ekstrak 30 citra referensi
+    ref_db = {}
+    for fn in sorted(os.listdir(ref_dir)):
+        if not fn.lower().endswith((".jpg", ".jpeg", ".png")):
+            continue
+        kode = os.path.splitext(fn)[0]
+        res = _ekstrak_satu_citra(os.path.join(ref_dir, fn), app_insight, ulang_waktu=1)
+        if res is not None:
+            ref_db[kode] = res["vektor"]
+
+    if len(ref_db) == 0:
+        return {"status": "Tidak ada citra referensi valid pada folder referensi/."}
+
+    # 2. Muat dan partisi citra uji secara bebas bocor (Validasi vs Uji Akhir)
+    kondisi_list = ["normal", "redup", "backlight", "masker", "oklusi_tangan", "sudut_miring"]
+    validasi_set, uji_set = [], []
+
+    for kond in kondisi_list:
+        k_dir = os.path.join(uji_dir, kond)
+        if not os.path.isdir(k_dir):
+            continue
+        per_siswa = {}
+        for fn in sorted(os.listdir(k_dir)):
+            if not fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                continue
+            kode = fn.split("_")[0]
+            if kode not in ref_db:
+                continue
+            res = _ekstrak_satu_citra(os.path.join(k_dir, fn), app_insight, ulang_waktu=3)
+            if res is not None:
+                per_siswa.setdefault(kode, []).append({"kode": kode, "kondisi": kond, "kacamata": kacamata_map.get(kode, 0), **res})
+
+        for kode, items in per_siswa.items():
+            if kond in ("normal", "redup", "backlight") and len(items) >= 2:
+                validasi_set.append(items[0])
+                uji_set.extend(items[1:2])
+            else:
+                uji_set.extend(items)
+
+    if not validasi_set or not uji_set:
+        return {"status": "Data validasi atau uji akhir SMK masih kosong."}
+
+    # 3. Kalibrasi EER per model pada Subset Validasi (skor genuine vs silang 29 siswa)
+    tau_eer_map, eer_map = {}, {}
+    for m in MODELS:
+        gen_scores, imp_scores = [], []
+        for item in validasi_set:
+            v_uji = item["vektor"][m]
+            for kode_ref, v_ref_dict in ref_db.items():
+                jarak = hitung_jarak_cosine(v_uji, v_ref_dict[m])
+                if kode_ref == item["kode"]:
+                    gen_scores.append(jarak)
+                else:
+                    imp_scores.append(jarak)
+        tau_star, eer_val = kalibrasi_eer(gen_scores, imp_scores)
+        tau_eer_map[m] = tau_star
+        eer_map[m] = eer_val
+
+    # 4. Evaluasi Agregat pada Subset Uji Akhir
+    agregat_list = []
+    pred_benar_per_model = {}
+    f1_makro_map, waktu_total_map = {}, {}
+
+    def _prediksi_open_set(item, m, pakai_adaptif=False):
+        t_m0 = time.perf_counter()
+        best_kode, best_dist = None, float("inf")
+        for kode_ref, v_ref_dict in ref_db.items():
+            d_val = hitung_jarak_cosine(item["vektor"][m], v_ref_dict[m])
+            if d_val < best_dist:
+                best_dist = d_val
+                best_kode = kode_ref
+        t_match = (time.perf_counter() - t_m0) * 1000.0
+        tau_pakai = 0.55 if (pakai_adaptif and item["is_oklusi"]) else tau_eer_map[m]
+        pred = best_kode if best_dist <= tau_pakai else "Tidak Dikenali"
+        return pred, best_dist, t_match
+
+    for m in MODELS:
+        y_true, y_pred, waktu_ms = [], [], []
+        for item in uji_set:
+            pred, _, t_match = _prediksi_open_set(item, m, pakai_adaptif=True)
+            y_true.append(item["kode"])
+            y_pred.append(pred)
+            waktu_ms.append(item["t_deteksi_ms"] + item["t_ekstraksi_ms"][m] + t_match)
+
+        pred_benar_per_model[m] = [yt == yp for yt, yp in zip(y_true, y_pred)]
+        met = hitung_metrik_multikelas(y_true, y_pred)
+        rerata_t = round(float(np.mean(waktu_ms)), 2)
+        f1_makro_map[m] = met["f1_makro"]
+        waktu_total_map[m] = rerata_t
+        agregat_list.append({
+            "Model": m,
+            "Tau EER": tau_eer_map[m],
+            "EER": eer_map[m],
+            "Akurasi (%)": met["akurasi"],
+            "Presisi Makro (%)": met["presisi_makro"],
+            "Recall Makro (%)": met["recall_makro"],
+            "F1-Score Makro (%)": met["f1_makro"],
+            "F1-Score Mikro (%)": met["f1_mikro"],
+            "Waktu CPU (ms)": rerata_t,
+        })
+
+    # 5. Evaluasi Per Kondisi (termasuk masker & oklusi tangan dgn tau* vs adaptif 0.55) + Kacamata
+    per_kondisi_list = []
+    for kond in kondisi_list:
+        sub = [x for x in uji_set if x["kondisi"] == kond]
+        if not sub:
+            continue
+        mode_opsi = [(False, "Tau EER"), (True, "Adaptif 0.55")] if kond in ("masker", "oklusi_tangan") else [(False, "Tau EER")]
+        for use_adapt, label_tau in mode_opsi:
+            for m in MODELS:
+                yt_k = [x["kode"] for x in sub]
+                yp_k = [_prediksi_open_set(x, m, pakai_adaptif=use_adapt)[0] for x in sub]
+                met_k = hitung_metrik_multikelas(yt_k, yp_k)
+                per_kondisi_list.append({
+                    "Kondisi": f"{kond} ({label_tau})",
+                    "Model": m,
+                    "Jumlah": len(sub),
+                    "Akurasi (%)": met_k["akurasi"],
+                    "F1-Score Makro (%)": met_k["f1_makro"],
+                })
+
+    for label_kc, flag in [("Berkacamata", 1), ("Tidak Berkacamata", 0)]:
+        sub_kc = [x for x in uji_set if x["kacamata"] == flag]
+        if not sub_kc:
+            continue
+        for m in MODELS:
+            yt_k = [x["kode"] for x in sub_kc]
+            yp_k = [_prediksi_open_set(x, m, pakai_adaptif=True)[0] for x in sub_kc]
+            met_k = hitung_metrik_multikelas(yt_k, yp_k)
+            per_kondisi_list.append({
+                "Kondisi": f"Atribut: {label_kc}",
+                "Model": m,
+                "Jumlah": len(sub_kc),
+                "Akurasi (%)": met_k["akurasi"],
+                "F1-Score Makro (%)": met_k["f1_makro"],
+            })
+
+    # 6. Uji McNemar & Skor Komposit S
+    pasangan = [("InsightFace", "ArcFace"), ("InsightFace", "Facenet512"), ("ArcFace", "Facenet512")]
+    mcnemar_list = []
+    for a, b in pasangan:
+        res_mc = uji_mcnemar_berpasangan(pred_benar_per_model[a], pred_benar_per_model[b], jumlah_pasangan=3)
+        mcnemar_list.append({"Pasangan": f"{a} vs {b}", **res_mc})
+
+    rekomendasi = hitung_rekomendasi_komposit(f1_makro_map, waktu_total_map, w_list=(0.7, 0.5, 0.9))
+
+    hasil_smk = {
+        "rekomendasi_optimal": rekomendasi["w=0.7"]["terbaik"],
+        "skor_komposit": rekomendasi,
+        "agregat": agregat_list,
+        "per_kondisi": per_kondisi_list,
+        "mcnemar": mcnemar_list,
+    }
+    os.makedirs(os.path.dirname(output_json_path), exist_ok=True)
+    with open(output_json_path, "w", encoding="utf-8") as fs:
+        json.dump(hasil_smk, fs, indent=2)
+    return hasil_smk
