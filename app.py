@@ -12,7 +12,11 @@ from core.embedding_extractor import (
     ekstrak_insightface,
     inisialisasi_insightface,
 )
-from core.evaluator import jalankan_evaluasi_lfw
+from core.evaluator import (
+    jalankan_evaluasi_lfw,
+    jalankan_evaluasi_smk,
+    siapkan_dataset_lfw,
+)
 from core.occlusion_detector import deteksi_oklusi_anatomis
 from core.preprocessor import (
     deteksi_dan_selaraskan_wajah,
@@ -277,9 +281,6 @@ elif menu == "Data Siswa & Log Kehadiran":
 # ============================================================
 # MODUL 4: EVALUASI & REKOMENDASI MODEL (DATA RIIL, TANPA DUMMY)
 # ============================================================
-# Tambahkan di bagian import atas app.py:
-# from core.evaluator import jalankan_evaluasi_lfw, jalankan_evaluasi_smk, siapkan_dataset_lfw
-
 elif menu == "Evaluasi & Rekomendasi Model":
     st.title("Evaluasi Dua Jalur & Rekomendasi Model Optimal")
     st.caption("Menjalankan dan menampilkan hasil empiris aktual Jalur 1 (LFW SVM) dan Jalur 2 (Siswa SMK).")
