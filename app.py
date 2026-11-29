@@ -277,35 +277,64 @@ elif menu == "Data Siswa & Log Kehadiran":
 # ============================================================
 # MODUL 4: EVALUASI & REKOMENDASI MODEL (DATA RIIL, TANPA DUMMY)
 # ============================================================
+# Tambahkan di bagian import atas app.py:
+# from core.evaluator import jalankan_evaluasi_lfw, jalankan_evaluasi_smk, siapkan_dataset_lfw
+
 elif menu == "Evaluasi & Rekomendasi Model":
     st.title("Evaluasi Dua Jalur & Rekomendasi Model Optimal")
-    st.caption("Menampilkan hasil empiris aktual dari berkas evaluasi (data/hasil_evaluasi.json) serta jalur LFW SVM.")
+    st.caption("Menjalankan dan menampilkan hasil empiris aktual Jalur 1 (LFW SVM) dan Jalur 2 (Siswa SMK).")
 
-    eval_json_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "hasil_evaluasi.json")
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    eval_lfw_path = os.path.join(base_dir, "data", "hasil_evaluasi_lfw.json")
+    eval_smk_path = os.path.join(base_dir, "data", "hasil_evaluasi.json")
 
     tab_lfw, tab_smk, tab_live_scan = st.tabs([
-        "Jalur 1: Dataset Sekunder LFW (SVM)",
+        "Jalur 1: Dataset Baseline LFW (SVM)",
         "Jalur 2: Dataset Siswa SMK & Rekomendasi",
         "Riwayat Pemindaian Aplikasi",
     ])
 
     with tab_lfw:
-        lfw_dir = st.text_input("Direktori Dataset LFW terpartisi:", value="data/lfw_200")
-        if st.button("Jalankan Evaluasi LFW (SVM)", type="primary"):
-            with st.spinner("Mengekstrak fitur LFW, melatih SVM, dan menguji 50 subjek tak terlatih..."):
-                res_lfw = jalankan_evaluasi_lfw(lfw_dir, app_insight)
-            if "model" in res_lfw:
-                st.success(f"Model Terbaik pada Baseline LFW: **{res_lfw['model_terbaik_lfw']}**")
-                df_lfw = pd.DataFrame.from_dict(res_lfw["model"], orient="index").reset_index().rename(columns={"index": "Model"})
-                st.dataframe(df_lfw, use_container_width=True, hide_index=True)
-            else:
-                st.warning(res_lfw.get("status", "Gagal memuat data LFW."))
+        lfw_dir = st.text_input("Direktori Dataset LFW (200 Subjek):", value="data/lfw_200")
+        c_lfw1, c_lfw2 = st.columns(2)
+        with c_lfw1:
+            if st.button("1. Unduh & Siapkan Dataset LFW (200 Subjek)", type="secondary"):
+                with st.spinner("Mengunduh LFW via scikit-learn dan membagi 100/50/50..."):
+                    manifest = siapkan_dataset_lfw(target_dir=lfw_dir)
+                st.success("Dataset LFW 200 subjek siap digunakan.")
+                st.json(manifest)
+        with c_lfw2:
+            if st.button("2. Jalankan Evaluasi LFW (SVM)", type="primary"):
+                with st.spinner("Mengekstrak fitur LFW, melatih SVM, kalibrasi EER, dan menguji 50 subjek tak terlatih..."):
+                    res_lfw = jalankan_evaluasi_lfw(lfw_dir, app_insight, output_json_path=eval_lfw_path)
+                if "model" in res_lfw:
+                    st.success(f"Evaluasi LFW selesai! Model Terbaik LFW: **{res_lfw['model_terbaik_lfw']}**")
+                else:
+                    st.warning(res_lfw.get("status", "Gagal memuat data LFW."))
+
+        if os.path.exists(eval_lfw_path):
+            with open(eval_lfw_path, "r", encoding="utf-8") as fl:
+                data_lfw = json.load(fl)
+            st.info(f"Model Terbaik Baseline LFW: **{data_lfw.get('model_terbaik_lfw', '-')}**")
+            df_lfw = pd.DataFrame.from_dict(data_lfw["model"], orient="index").reset_index().rename(columns={"index": "Model"})
+            st.dataframe(df_lfw, use_container_width=True, hide_index=True)
 
     with tab_smk:
-        if os.path.exists(eval_json_path):
-            with open(eval_json_path, "r", encoding="utf-8") as f_eval:
+        smk_dir = st.text_input("Direktori Dataset Siswa SMK:", value="data/smk_dataset")
+        if st.button("Jalankan Evaluasi Dataset Siswa SMK", type="primary"):
+            with st.spinner("Mengevaluasi 30 siswa SMK (EER, kondisi/oklusi, waktu CPU, McNemar, Skor S)..."):
+                res_smk = jalankan_evaluasi_smk(smk_dir, app_insight, output_json_path=eval_smk_path)
+            if "rekomendasi_optimal" in res_smk:
+                st.success(f"Evaluasi SMK selesai! Rekomendasi Model Optimal: **{res_smk['rekomendasi_optimal']}**")
+            else:
+                st.warning(res_smk.get("status", "Gagal memuat data SMK."))
+
+        if os.path.exists(eval_smk_path):
+            with open(eval_smk_path, "r", encoding="utf-8") as f_eval:
                 hasil_smk = json.load(f_eval)
             st.success(f"Rekomendasi Model Optimal (w=0,7): **{hasil_smk.get('rekomendasi_optimal', '-')}**")
+            if "skor_komposit" in hasil_smk:
+                st.write("Analisis Sensitivitas Skor Komposit ($S$):", hasil_smk["skor_komposit"])
             if "agregat" in hasil_smk:
                 st.subheader("Perbandingan Agregat Subset Uji Akhir (180 Citra)")
                 st.dataframe(pd.DataFrame(hasil_smk["agregat"]), use_container_width=True, hide_index=True)
@@ -316,7 +345,7 @@ elif menu == "Evaluasi & Rekomendasi Model":
                 st.subheader("Uji Signifikansi Statistik McNemar (Koreksi Bonferroni α' = 0,0167)")
                 st.dataframe(pd.DataFrame(hasil_smk["mcnemar"]), use_container_width=True, hide_index=True)
         else:
-            st.info("Berkas `data/hasil_evaluasi.json` belum tersedia. Jalankan skrip evaluasi dataset siswa SMK Anda terlebih dahulu untuk menampilkan metrik riil di sini.")
+            st.info("Taruh foto referensi & uji 30 siswa di `data/smk_dataset/`, lalu klik tombol di atas untuk menghasilkan angka riil BAB IV.")
 
     with tab_live_scan:
         df_komp = db.ambil_log_komparasi_df()
@@ -324,44 +353,7 @@ elif menu == "Evaluasi & Rekomendasi Model":
             st.dataframe(df_komp, use_container_width=True, hide_index=True)
         else:
             st.info("Belum ada riwayat pemindaian langsung.")
-
-# ============================================================
-# MODUL 5: PENGUJIAN KONDISI & OKLUSI (INSPEKSI DIAGNOSTIK)
-# ============================================================
-elif menu == "Pengujian Kondisi & Oklusi":
-    st.title("Inspeksi Diagnostik Prapemrosesan & Oklusi")
-    st.caption("Uji satu citra untuk melihat hasil deteksi wajah, nilai YCrCb oklusi masker/tangan, dan skor jarak ketiga model.")
-
-    file_uji = st.file_uploader("Unggah citra uji (.jpg/.png):", type=["jpg", "jpeg", "png"])
-    if file_uji is not None:
-        face_crop, img_pil, det_name, is_oklusi, status_oklusi, detail_oklusi, vektor, durasi = _proses_ekstraksi_lengkap(
-            file_uji, is_mirror=False
-        )
-        if face_crop is None:
-            st.error("Wajah gagal terdeteksi.")
-        else:
-            c1, c2 = st.columns([1, 1.4])
-            with c1:
-                st.image(img_pil, caption=f"Detektor: {det_name} ({durasi['Deteksi']} ms)", width=260)
-                st.write(f"**Status Oklusi:** {status_oklusi}")
-                st.json(detail_oklusi)
-            with c2:
-                daftar_siswa = db.ambil_semua_siswa()
-                if daftar_siswa:
-                    tau_aktif = st.session_state["thresh_oklusi"]
-                    ambang = {
-                        "InsightFace": tau_aktif if is_oklusi else st.session_state["thresh_insight"],
-                        "ArcFace": tau_aktif if is_oklusi else st.session_state["thresh_arcface"],
-                        "Facenet512": tau_aktif if is_oklusi else st.session_state["thresh_facenet"],
-                    }
-                    kandidat, lolos, hasil_komp, konsensus, _ = evaluasi_konsensus(
-                        daftar_siswa, vektor, ambang, primary_anchor=st.session_state["primary_anchor"]
-                    )
-                    st.write(f"**Kandidat Terdekat:** {kandidat['nama_siswa'] if kandidat else '-'} | **Hasil:** {'Dikenali' if lolos else 'Ditolak'} ({konsensus})")
-                    st.dataframe(pd.DataFrame.from_dict(hasil_komp, orient="index"), use_container_width=True)
-                else:
-                    st.info("Daftarkan minimal 1 siswa di Modul 2 untuk melihat skor pencocokan.")
-
+            
 # ============================================================
 # MODUL 6: PENGATURAN AMBANG BATAS
 # ============================================================
