@@ -9,5 +9,5 @@ pandas
 numpy
 pillow
 scikit-learn
-werkzeug
-gdown
+scipy
+joblib
