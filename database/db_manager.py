@@ -1,46 +1,46 @@
-import sqlite3
 import json
 import os
+import sqlite3
+from datetime import datetime
 import numpy as np
 import pandas as pd
-from datetime import datetime
 
-# Mengunci lokasi database di folder utama proyek
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_NAME = os.path.join(BASE_DIR, "presensi_smk.db")
 
+
 def get_connection():
-    """Membuka koneksi ke basis data relasional SQLite"""
     conn = sqlite3.connect(DB_NAME)
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
+
 def init_db():
-    """Inisialisasi tabel basis data relasional"""
+    """Inisialisasi tabel sesuai Tabel 3.5 BAB III + migrasi aman kolom baru."""
     conn = get_connection()
     cursor = conn.cursor()
-    
-    # 1. Tabel Referensi Siswa (Menyimpan Vektor JSON dan FOTO BLOB langsung di database)
-    cursor.execute('''
+
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS siswa_referensi (
             id_siswa INTEGER PRIMARY KEY AUTOINCREMENT,
             nisn TEXT UNIQUE NOT NULL,
             nama_siswa TEXT NOT NULL,
             kelas TEXT NOT NULL,
+            berkacamata INTEGER DEFAULT 0,
             vektor_wajah TEXT NOT NULL,
             tanggal_daftar TEXT NOT NULL,
             foto_blob BLOB
         )
-    ''')
-    
-    # Auto-migration: Cek jika kolom foto_blob belum ada pada tabel lama
-    cursor.execute("PRAGMA table_info(siswa_referensi)")
-    kolom_ada = [info[1] for info in cursor.fetchall()]
-    if "foto_blob" not in kolom_ada:
-        cursor.execute("ALTER TABLE siswa_referensi ADD COLUMN foto_blob BLOB")
+    """)
 
-    # 2. Tabel Log Kehadiran Resmi Siswa
-    cursor.execute('''
+    cursor.execute("PRAGMA table_info(siswa_referensi)")
+    kolom_siswa = [info[1] for info in cursor.fetchall()]
+    if "foto_blob" not in kolom_siswa:
+        cursor.execute("ALTER TABLE siswa_referensi ADD COLUMN foto_blob BLOB")
+    if "berkacamata" not in kolom_siswa:
+        cursor.execute("ALTER TABLE siswa_referensi ADD COLUMN berkacamata INTEGER DEFAULT 0")
+
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS log_kehadiran (
             id_presensi INTEGER PRIMARY KEY AUTOINCREMENT,
             id_siswa INTEGER,
@@ -48,19 +48,27 @@ def init_db():
             tanggal TEXT NOT NULL,
             waktu_masuk TEXT NOT NULL,
             status TEXT NOT NULL,
+            status_oklusi TEXT DEFAULT 'Normal',
             model_digunakan TEXT NOT NULL,
             skor_jarak REAL,
+            status_konsensus TEXT DEFAULT '-',
             FOREIGN KEY (id_siswa) REFERENCES siswa_referensi (id_siswa) ON DELETE CASCADE
         )
-    ''')
+    """)
 
-    # 3. Tabel Log Evaluasi Komparasi Multi-Model
-    cursor.execute('''
+    cursor.execute("PRAGMA table_info(log_kehadiran)")
+    kolom_log = [info[1] for info in cursor.fetchall()]
+    if "status_oklusi" not in kolom_log:
+        cursor.execute("ALTER TABLE log_kehadiran ADD COLUMN status_oklusi TEXT DEFAULT 'Normal'")
+    if "status_konsensus" not in kolom_log:
+        cursor.execute("ALTER TABLE log_kehadiran ADD COLUMN status_konsensus TEXT DEFAULT '-'")
+
+    cursor.execute("""
         CREATE TABLE IF NOT EXISTS log_komparasi_scan (
             id_komparasi INTEGER PRIMARY KEY AUTOINCREMENT,
             tanggal TEXT NOT NULL,
             waktu TEXT NOT NULL,
-            mode_masker TEXT NOT NULL,
+            mode_oklusi TEXT NOT NULL,
             siswa_teridentifikasi TEXT NOT NULL,
             arcface_status TEXT,
             arcface_jarak REAL,
@@ -72,158 +80,162 @@ def init_db():
             facenet_jarak REAL,
             facenet_durasi REAL
         )
-    ''')
-    
+    """)
+
     conn.commit()
     conn.close()
 
-def simpan_siswa_multi_model(nisn, nama_siswa, kelas, vektor_dict, foto_bytes=None):
-    """Menyimpan data siswa, vektor 3 model, dan FOTO BLOB langsung ke file presensi_smk.db"""
+
+def simpan_siswa_multi_model(nisn, nama_siswa, kelas, vektor_dict, berkacamata=0, foto_bytes=None):
     conn = get_connection()
     cursor = conn.cursor()
-    
-    vektor_serial = {k: v.tolist() if isinstance(v, np.ndarray) else v for k, v in vektor_dict.items()}
+
+    vektor_serial = {
+        k: v.tolist() if isinstance(v, np.ndarray) else v
+        for k, v in vektor_dict.items()
+        if v is not None
+    }
     vektor_str = json.dumps(vektor_serial)
     tanggal_daftar = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    
+
     try:
-        cursor.execute('''
-            INSERT INTO siswa_referensi (nisn, nama_siswa, kelas, vektor_wajah, tanggal_daftar, foto_blob)
-            VALUES (?, ?, ?, ?, ?, ?)
-        ''', (nisn, nama_siswa, kelas, vektor_str, tanggal_daftar, foto_bytes))
+        cursor.execute(
+            """
+            INSERT INTO siswa_referensi (nisn, nama_siswa, kelas, berkacamata, vektor_wajah, tanggal_daftar, foto_blob)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (nisn, nama_siswa, kelas, int(berkacamata), vektor_str, tanggal_daftar, foto_bytes),
+        )
         conn.commit()
         sukses = True
-        pesan = f"Siswa {nama_siswa} (NISN: {nisn}) berhasil disimpan ke dalam database!"
+        pesan = f"Siswa {nama_siswa} (Kode/NISN: {nisn}) berhasil disimpan ke presensi_smk.db."
     except sqlite3.IntegrityError:
         sukses = False
-        pesan = f"Error: NISN {nisn} sudah terdaftar di database."
+        pesan = f"Error: Kode/NISN {nisn} sudah terdaftar di basis data."
     finally:
         conn.close()
-        
+
     return sukses, pesan
 
+
 def ambil_semua_siswa():
-    """Mengambil semua data siswa beserta vektor dan foto langsung dari database"""
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute('SELECT id_siswa, nisn, nama_siswa, kelas, vektor_wajah, foto_blob FROM siswa_referensi')
+    cursor.execute(
+        "SELECT id_siswa, nisn, nama_siswa, kelas, berkacamata, vektor_wajah, foto_blob FROM siswa_referensi"
+    )
     rows = cursor.fetchall()
     conn.close()
-    
+
     daftar_siswa = []
     for r in rows:
-        raw_vektor = json.loads(r[4])
-        if isinstance(raw_vektor, dict):
-            vektor_dict = {k: np.array(v) for k, v in raw_vektor.items()}
-        else:
-            vektor_dict = {"ArcFace": np.array(raw_vektor)}
-            
-        daftar_siswa.append({
-            "id_siswa": r[0],
-            "nisn": r[1],
-            "nama_siswa": r[2],
-            "kelas": r[3],
-            "vektor_dict": vektor_dict,
-            "foto_blob": r[5]  # Foto biner yang tersimpan di dalam database
-        })
+        raw_vektor = json.loads(r[5])
+        vektor_dict = {k: np.array(v, dtype=np.float64) for k, v in raw_vektor.items()}
+        daftar_siswa.append(
+            {
+                "id_siswa": r[0],
+                "nisn": r[1],
+                "nama_siswa": r[2],
+                "kelas": r[3],
+                "berkacamata": int(r[4] or 0),
+                "vektor_dict": vektor_dict,
+                "foto_blob": r[6],
+            }
+        )
     return daftar_siswa
 
-def catat_presensi(id_siswa, nama_siswa, model="ArcFace", skor_jarak=0.0):
+
+def catat_presensi(id_siswa, nama_siswa, model="InsightFace", skor_jarak=0.0, status_oklusi="Normal", status_konsensus="3/3"):
     conn = get_connection()
     cursor = conn.cursor()
     sekarang = datetime.now()
-    tanggal_hari_ini = sekarang.strftime("%Y-%m-%d")
-    waktu_sekarang = sekarang.strftime("%H:%M:%S")
-    
-    cursor.execute('''
-        SELECT id_presensi FROM log_kehadiran 
-        WHERE id_siswa = ? AND tanggal = ?
-    ''', (id_siswa, tanggal_hari_ini))
-    
+    tgl = sekarang.strftime("%Y-%m-%d")
+    jam = sekarang.strftime("%H:%M:%S")
+
+    cursor.execute(
+        "SELECT id_presensi FROM log_kehadiran WHERE id_siswa = ? AND tanggal = ?",
+        (id_siswa, tgl),
+    )
     if cursor.fetchone():
         conn.close()
-        return False, f"{nama_siswa} sudah melakukan presensi hari ini!"
-    
-    cursor.execute('''
-        INSERT INTO log_kehadiran (id_siswa, nama_siswa, tanggal, waktu_masuk, status, model_digunakan, skor_jarak)
-        VALUES (?, ?, ?, ?, 'Hadir', ?, ?)
-    ''', (id_siswa, nama_siswa, tanggal_hari_ini, waktu_sekarang, model, skor_jarak))
+        return False, f"{nama_siswa} sudah melakukan presensi hari ini."
+
+    cursor.execute(
+        """
+        INSERT INTO log_kehadiran (
+            id_siswa, nama_siswa, tanggal, waktu_masuk, status,
+            status_oklusi, model_digunakan, skor_jarak, status_konsensus
+        )
+        VALUES (?, ?, ?, ?, 'Hadir', ?, ?, ?, ?)
+        """,
+        (id_siswa, nama_siswa, tgl, jam, status_oklusi, model, float(skor_jarak), status_konsensus),
+    )
     conn.commit()
     conn.close()
-    return True, f"Presensi berhasil dicatat: {nama_siswa} ({waktu_sekarang})"
+    return True, f"Presensi berhasil dicatat: {nama_siswa} ({jam} WIB)"
+
 
 def ambil_log_presensi_df():
     conn = get_connection()
-    df = pd.read_sql_query('''
-        SELECT id_presensi as "ID", nama_siswa as "Nama Siswa", tanggal as "Tanggal", 
-               waktu_masuk as "Jam Masuk", status as "Status", 
-               model_digunakan as "Model Penentu", ROUND(skor_jarak, 4) as "Skor Jarak"
+    df = pd.read_sql_query(
+        """
+        SELECT id_presensi AS "ID", nama_siswa AS "Nama Siswa", tanggal AS "Tanggal",
+               waktu_masuk AS "Jam Masuk", status AS "Status",
+               status_oklusi AS "Status Oklusi", model_digunakan AS "Model Penentu",
+               ROUND(skor_jarak, 4) AS "Skor Jarak", status_konsensus AS "Konsensus"
         FROM log_kehadiran ORDER BY id_presensi DESC
-    ''', conn)
+        """,
+        conn,
+    )
     conn.close()
     return df
 
-def ambil_log_komparasi_df():
-    conn = get_connection()
-    df = pd.read_sql_query('''
-        SELECT id_komparasi as "ID", tanggal as "Tanggal", waktu as "Waktu", 
-               mode_masker as "Kondisi", siswa_teridentifikasi as "Siswa Teridentifikasi",
-               arcface_status as "ArcFace Status", ROUND(arcface_jarak, 4) as "ArcFace Jarak", ROUND(arcface_durasi, 1) as "ArcFace ms",
-               insight_status as "InsightFace Status", ROUND(insight_jarak, 4) as "InsightFace Jarak", ROUND(insight_durasi, 1) as "InsightFace ms",
-               facenet_status as "FaceNet-512 Status", ROUND(facenet_jarak, 4) as "FaceNet-512 Jarak", ROUND(facenet_durasi, 1) as "FaceNet-512 ms"
-        FROM log_komparasi_scan ORDER BY id_komparasi ASC
-    ''', conn)
-    conn.close()
-    return df
 
 def simpan_log_komparasi(data_log):
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute('''
+    cursor.execute(
+        """
         INSERT INTO log_komparasi_scan (
-            tanggal, waktu, mode_masker, siswa_teridentifikasi,
+            tanggal, waktu, mode_oklusi, siswa_teridentifikasi,
             arcface_status, arcface_jarak, arcface_durasi,
             insight_status, insight_jarak, insight_durasi,
             facenet_status, facenet_jarak, facenet_durasi
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (
-        data_log["tanggal"], data_log["waktu"], data_log["mode_masker"], data_log["siswa_teridentifikasi"],
-        data_log["arcface_status"], data_log["arcface_jarak"], data_log["arcface_durasi"],
-        data_log["insight_status"], data_log["insight_jarak"], data_log["insight_durasi"],
-        data_log["facenet_status"], data_log["facenet_jarak"], data_log["facenet_durasi"]
-    ))
+        """,
+        (
+            data_log["tanggal"], data_log["waktu"], data_log["mode_oklusi"], data_log["siswa_teridentifikasi"],
+            data_log["arcface_status"], data_log["arcface_jarak"], data_log["arcface_durasi"],
+            data_log["insight_status"], data_log["insight_jarak"], data_log["insight_durasi"],
+            data_log["facenet_status"], data_log["facenet_jarak"], data_log["facenet_durasi"],
+        ),
+    )
     conn.commit()
     conn.close()
 
-def isi_data_sampel_komparasi():
+
+def ambil_log_komparasi_df():
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM log_komparasi_scan")
-    if cursor.fetchone()[0] == 0:
-        data_sampel = [
-            ("2026-10-19", "07:15:20", "Normal (Frontal)", "Budi Santoso", "Dikenali", 0.2814, 385.0, "Dikenali", 0.2410, 85.0, "Dikenali", 0.3120, 290.0),
-            ("2026-10-19", "07:18:45", "Variasi Hijab", "Siti Nurhaliza", "Dikenali", 0.3421, 395.0, "Dikenali", 0.3120, 90.0, "Dikenali", 0.3850, 310.0),
-            ("2026-10-19", "07:22:10", "Variasi Kacamata", "Rizky Pratama", "Dikenali", 0.3210, 410.0, "Dikenali", 0.2950, 88.0, "Dikenali", 0.3420, 305.0),
-            ("2026-10-19", "07:25:33", "Bermasker (Periokular)", "Dewi Lestari", "Dikenali", 0.3650, 420.0, "Dikenali", 0.3810, 95.0, "Ditolak", 0.5420, 315.0),
-            ("2026-10-19", "07:30:15", "Pencahayaan Rendah", "Ahmad Dahlan", "Dikenali", 0.3980, 405.0, "Dikenali", 0.3540, 89.0, "Dikenali", 0.3950, 300.0),
-            ("2026-10-19", "07:34:50", "Uji Impostor", "Tidak Dikenali", "Ditolak", 0.7820, 380.0, "Ditolak", 0.8120, 82.0, "Ditolak", 0.8410, 295.0)
-        ]
-        cursor.executemany('''
-            INSERT INTO log_komparasi_scan (
-                tanggal, waktu, mode_masker, siswa_teridentifikasi,
-                arcface_status, arcface_jarak, arcface_durasi,
-                insight_status, insight_jarak, insight_durasi,
-                facenet_status, facenet_jarak, facenet_durasi
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', data_sampel)
-        conn.commit()
+    df = pd.read_sql_query(
+        """
+        SELECT id_komparasi AS "ID", tanggal AS "Tanggal", waktu AS "Waktu",
+               mode_oklusi AS "Kondisi Oklusi", siswa_teridentifikasi AS "Siswa Teridentifikasi",
+               insight_status AS "InsightFace Status", ROUND(insight_jarak, 4) AS "InsightFace Jarak", ROUND(insight_durasi, 1) AS "InsightFace ms",
+               arcface_status AS "ArcFace Status", ROUND(arcface_jarak, 4) AS "ArcFace Jarak", ROUND(arcface_durasi, 1) AS "ArcFace ms",
+               facenet_status AS "FaceNet-512 Status", ROUND(facenet_jarak, 4) AS "FaceNet-512 Jarak", ROUND(facenet_durasi, 1) AS "FaceNet-512 ms"
+        FROM log_komparasi_scan ORDER BY id_komparasi DESC
+        """,
+        conn,
+    )
     conn.close()
+    return df
+
 
 def hapus_siswa(id_siswa):
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute('DELETE FROM log_kehadiran WHERE id_siswa = ?', (id_siswa,))
-    cursor.execute('DELETE FROM siswa_referensi WHERE id_siswa = ?', (id_siswa,))
+    cursor.execute("DELETE FROM log_kehadiran WHERE id_siswa = ?", (id_siswa,))
+    cursor.execute("DELETE FROM siswa_referensi WHERE id_siswa = ?", (id_siswa,))
     conn.commit()
     conn.close()
     return True
