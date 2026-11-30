@@ -1,0 +1,48 @@
+{
+  "model_terbaik_lfw": "InsightFace",
+  "jumlah_sampel": {
+    "train": 725,
+    "cal_genuine": 100,
+    "cal_unknown": 50,
+    "test_genuine": 100,
+    "test_unknown": 50
+  },
+  "model": {
+    "InsightFace": {
+      "akurasi": 92.67,
+      "presisi_makro": 90.3,
+      "recall_makro": 92.02,
+      "f1_makro": 90.83,
+      "f1_mikro": 92.67,
+      "tau_eer": 0.96,
+      "eer": 0.04,
+      "penolakan_tak_terlatih_persen": 94.0,
+      "waktu_latih_svm_ms": 1250.16,
+      "rerata_waktu_uji_ms": 564.12
+    },
+    "ArcFace": {
+      "akurasi": 84.67,
+      "presisi_makro": 79.96,
+      "recall_makro": 83.05,
+      "f1_makro": 80.81,
+      "f1_mikro": 84.67,
+      "tau_eer": 0.95,
+      "eer": 0.075,
+      "penolakan_tak_terlatih_persen": 88.0,
+      "waktu_latih_svm_ms": 1052.01,
+      "rerata_waktu_uji_ms": 599.46
+    },
+    "Facenet512": {
+      "akurasi": 90.0,
+      "presisi_makro": 85.42,
+      "recall_makro": 86.12,
+      "f1_makro": 85.68,
+      "f1_mikro": 90.0,
+      "tau_eer": 0.94,
+      "eer": 0.08,
+      "penolakan_tak_terlatih_persen": 98.0,
+      "waktu_latih_svm_ms": 947.92,
+      "rerata_waktu_uji_ms": 618.01
+    }
+  }
+}

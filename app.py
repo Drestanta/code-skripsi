@@ -1,6 +1,7 @@
 import json
 import os
 import time
+import uuid
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -13,9 +14,11 @@ from core.embedding_extractor import (
     inisialisasi_insightface,
 )
 from core.evaluator import (
+    daftar_sampel_uji_lfw,
     jalankan_evaluasi_lfw,
     jalankan_evaluasi_smk,
     siapkan_dataset_lfw,
+    uji_satu_citra_lfw,
 )
 from core.occlusion_detector import deteksi_oklusi_anatomis
 from core.preprocessor import (
@@ -82,6 +85,76 @@ def _proses_ekstraksi_lengkap(uploaded_file, is_mirror=False):
     return face_crop, img_pil, det_name, is_oklusi, status_oklusi, detail_oklusi, vektor, durasi
 
 
+def _jalankan_uji_dataset_csv():
+    dataset_siswa = db.ambil_siswa_dataset_uji()
+    daftar_referensi = [siswa for siswa in dataset_siswa if siswa["terdaftar"]]
+    batch_id = uuid.uuid4().hex
+    hasil_pengujian = []
+
+    for siswa in dataset_siswa:
+        with open(siswa["foto_file"], "rb") as foto:
+            face_crop, _, _, is_oklusi, status_oklusi, _, vektor, _ = _proses_ekstraksi_lengkap(foto)
+
+        model_penentu = st.session_state["primary_anchor"]
+        if face_crop is None:
+            hasil_pengujian.append(
+                {
+                    "nisn_target": siswa["nisn"],
+                    "nama_target": siswa["nama_siswa"],
+                    "nisn_teridentifikasi": None,
+                    "nama_teridentifikasi": None,
+                    "hasil": "Wajah Tidak Terdeteksi",
+                    "status_oklusi": status_oklusi,
+                    "model_digunakan": model_penentu,
+                    "skor_jarak": None,
+                    "status_konsensus": "-",
+                    "detail_model": {},
+                }
+            )
+            continue
+
+        ambang = {
+            "InsightFace": st.session_state["thresh_oklusi"] if is_oklusi else st.session_state["thresh_insight"],
+            "ArcFace": st.session_state["thresh_oklusi"] if is_oklusi else st.session_state["thresh_arcface"],
+            "Facenet512": st.session_state["thresh_oklusi"] if is_oklusi else st.session_state["thresh_facenet"],
+        }
+        if model_penentu not in vektor or vektor[model_penentu] is None:
+            model_penentu = "ArcFace"
+
+        kandidat, lolos, detail_model, konsensus, _ = evaluasi_konsensus(
+            daftar_referensi,
+            vektor,
+            ambang,
+            primary_anchor=st.session_state["primary_anchor"],
+        )
+        if not siswa["terdaftar"]:
+            hasil = "NISN Belum Terdaftar"
+        elif lolos is None:
+            hasil = "Ditolak"
+        elif lolos["nisn"] == siswa["nisn"]:
+            hasil = "Dikenali"
+        else:
+            hasil = "Salah Identitas"
+
+        hasil_pengujian.append(
+            {
+                "nisn_target": siswa["nisn"],
+                "nama_target": siswa["nama_siswa"],
+                "nisn_teridentifikasi": kandidat["nisn"] if kandidat else None,
+                "nama_teridentifikasi": kandidat["nama_siswa"] if kandidat else None,
+                "hasil": hasil,
+                "status_oklusi": status_oklusi,
+                "model_digunakan": model_penentu,
+                "skor_jarak": detail_model.get(model_penentu, {}).get("jarak"),
+                "status_konsensus": konsensus,
+                "detail_model": detail_model,
+            }
+        )
+
+    db.simpan_log_pengujian_csv(batch_id, hasil_pengujian)
+    return batch_id, hasil_pengujian
+
+
 # ============================================================
 # SIDEBAR NAVIGASI 6 MODUL (SESUAI TABEL 3.2 BAB III)
 # ============================================================
@@ -123,10 +196,17 @@ if menu == "Pemindaian Presensi Langsung":
 
     with col_res:
         if foto_cam is not None:
-            daftar_siswa = db.ambil_semua_siswa()
+            dataset_siswa = db.ambil_siswa_dataset_uji()
+            daftar_siswa = [siswa for siswa in dataset_siswa if siswa["terdaftar"]]
             if not daftar_siswa:
-                st.warning("Basis data siswa masih kosong. Silakan daftarkan siswa terlebih dahulu pada Modul 2.")
+                st.warning("Belum ada siswa pada CSV uji yang memiliki embedding wajah di basis data.")
             else:
+                belum_terdaftar = len(dataset_siswa) - len(daftar_siswa)
+                if belum_terdaftar:
+                    st.warning(
+                        f"{belum_terdaftar} dari {len(dataset_siswa)} NISN pada CSV belum memiliki embedding wajah; "
+                        "siswa tersebut belum dapat dikenali."
+                    )
                 with st.spinner("Mengekstrak fitur 512-D & menjalankan Single Identity Consensus Lock..."):
                     face_crop, _, det_name, is_oklusi, status_oklusi, detail_oklusi, vektor, durasi = _proses_ekstraksi_lengkap(
                         foto_cam, is_mirror=True
@@ -239,7 +319,20 @@ elif menu == "Pendaftaran Siswa (One-Shot)":
 # ============================================================
 elif menu == "Data Siswa & Log Kehadiran":
     st.title("Data Siswa Terdaftar & Log Kehadiran")
-    tab_log, tab_siswa = st.tabs(["Log Kehadiran Harian", "Daftar Siswa Terdaftar"])
+    tab_log, tab_log_uji, tab_siswa = st.tabs([
+        "Log Kehadiran Harian",
+        "Log Pengujian Dataset",
+        "Daftar Siswa CSV Uji",
+    ])
+
+    ringkasan_uji = st.session_state.get("ringkasan_uji_dataset_csv")
+    if ringkasan_uji:
+        st.success(
+            f"Pengujian {ringkasan_uji['batch_id']}: {ringkasan_uji['dikenali']} dikenali benar, "
+            f"{ringkasan_uji['salah_identitas']} salah identitas, "
+            f"{ringkasan_uji['ditolak']} ditolak, "
+            f"{ringkasan_uji['wajah_tidak_terdeteksi']} wajah tidak terdeteksi."
+        )
 
     with tab_log:
         df_log = db.ambil_log_presensi_df()
@@ -255,28 +348,55 @@ elif menu == "Data Siswa & Log Kehadiran":
         else:
             st.info("Belum ada catatan presensi harian.")
 
+    with tab_log_uji:
+        df_log_uji = db.ambil_log_pengujian_csv_df()
+        if len(df_log_uji) > 0:
+            st.dataframe(df_log_uji, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Unduh Hasil Pengujian CSV (.CSV)",
+                df_log_uji.to_csv(index=False).encode("utf-8"),
+                file_name=f"Hasil_Uji_Siswa_{time.strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+            )
+        else:
+            st.info("Belum ada hasil pengujian dataset CSV.")
+
     with tab_siswa:
-        daftar_siswa = db.ambil_semua_siswa()
-        if daftar_siswa:
+        dataset_siswa = db.ambil_siswa_dataset_uji()
+        if dataset_siswa:
             df_s = pd.DataFrame([
                 {
-                    "ID": s["id_siswa"],
-                    "Kode/NISN": s["nisn"],
+                    "NISN": s["nisn"],
                     "Nama": s["nama_siswa"],
                     "Kelas": s["kelas"],
-                    "Kacamata": "Ya" if s["berkacamata"] == 1 else "Tidak",
+                    "Status Wajah": "Embedding tersedia" if s["terdaftar"] else "Belum didaftarkan",
                 }
-                for s in daftar_siswa
+                for s in dataset_siswa
             ])
             st.dataframe(df_s, use_container_width=True, hide_index=True)
-            pilih = st.selectbox("Pilih siswa:", [f"{s['id_siswa']} - {s['nama_siswa']}" for s in daftar_siswa])
-            id_hapus = int(pilih.split(" - ")[0])
-            if st.button("Hapus Siswa Terpilih", type="secondary"):
-                db.hapus_siswa(id_hapus)
-                st.success("Data siswa berhasil dihapus.")
+            siswa_terdaftar = {s["nisn"]: s for s in dataset_siswa if s["terdaftar"]}
+            st.caption(
+                f"{len(siswa_terdaftar)} dari {len(dataset_siswa)} siswa pada CSV memiliki embedding wajah di basis data."
+            )
+            if st.button("Uji Semua Foto CSV dan Simpan Hasil", type="primary"):
+                with st.spinner("Mengekstrak wajah dan menjalankan konsensus untuk seluruh foto CSV..."):
+                    batch_id, hasil_pengujian = _jalankan_uji_dataset_csv()
+                st.session_state["ringkasan_uji_dataset_csv"] = {
+                    "batch_id": batch_id,
+                    "dikenali": sum(h["hasil"] == "Dikenali" for h in hasil_pengujian),
+                    "salah_identitas": sum(h["hasil"] == "Salah Identitas" for h in hasil_pengujian),
+                    "ditolak": sum(h["hasil"] == "Ditolak" for h in hasil_pengujian),
+                    "wajah_tidak_terdeteksi": sum(h["hasil"] == "Wajah Tidak Terdeteksi" for h in hasil_pengujian),
+                }
                 st.rerun()
+            if siswa_terdaftar:
+                nisn_hapus = st.selectbox("Pilih NISN untuk menghapus:", list(siswa_terdaftar))
+                if st.button("Hapus Siswa Terpilih", type="secondary"):
+                    db.hapus_siswa(siswa_terdaftar[nisn_hapus]["id_siswa"])
+                    st.success("Data siswa berhasil dihapus dari basis data.")
+                    st.rerun()
         else:
-            st.info("Belum ada siswa terdaftar.")
+            st.info("CSV uji belum berisi data siswa.")
 
 # ============================================================
 # MODUL 4: EVALUASI & REKOMENDASI MODEL (DATA RIIL, TANPA DUMMY)
@@ -354,7 +474,87 @@ elif menu == "Evaluasi & Rekomendasi Model":
             st.dataframe(df_komp, use_container_width=True, hide_index=True)
         else:
             st.info("Belum ada riwayat pemindaian langsung.")
-            
+
+# ============================================================
+# MODUL 5: PENGUJIAN KONDISI, OKLUSI, & DATASET BASELINE LFW
+# ============================================================
+elif menu == "Pengujian Kondisi & Oklusi":
+    st.title("Pengujian Sistem: Kondisi Siswa & Dataset Baseline LFW")
+    st.caption("Pilih pengujian interaktif pada dataset baseline LFW (SVM terlatih vs tak terlatih) atau inspeksi kondisi/oklusi citra siswa.")
+
+    tab_uji_lfw, tab_uji_oklusi = st.tabs([
+        "Uji Interaktif Dataset Baseline LFW (200 Subjek)",
+        "Inspeksi Kondisi Visual & Oklusi (Siswa SMK)",
+    ])
+
+    with tab_uji_lfw:
+        lfw_dir = "data/lfw_200"
+        manifest_path = os.path.join(lfw_dir, "manifest_lfw.json")
+        if not os.path.exists(manifest_path):
+            st.warning("Dataset baseline LFW belum tersedia di `data/lfw_200`.")
+            if st.button("Unduh & Siapkan Dataset Baseline LFW Sekarang", type="primary"):
+                with st.spinner("Mengunduh & mempartisi LFW 200 subjek..."):
+                    manifest = siapkan_dataset_lfw(target_dir=lfw_dir)
+                st.success("Dataset LFW berhasil disiapkan.")
+                st.json(manifest)
+                st.rerun()
+        else:
+            sampel_lfw = daftar_sampel_uji_lfw(lfw_dir)
+            if not sampel_lfw:
+                st.warning("Sampel uji LFW tidak ditemukan.")
+            else:
+                opsi_label = [f"[{s['kelompok']}] {s['subjek']} - {os.path.basename(s['path'])}" for s in sampel_lfw]
+                idx_pilih = st.selectbox("Pilih Citra Uji dari Dataset Baseline LFW:", range(len(sampel_lfw)), format_func=lambda i: opsi_label[i])
+                item_pilih = sampel_lfw[idx_pilih]
+
+                c_lfw_img, c_lfw_res = st.columns([1, 1.6])
+                with c_lfw_img:
+                    st.image(item_pilih["path"], caption=f"Ground Truth: {item_pilih['label_asli']}", width=220)
+                with c_lfw_res:
+                    if st.button("Uji Citra LFW dengan Model SVM Terlatih", type="primary"):
+                        if not os.path.exists("data/models_lfw/svm_lfw_InsightFace.pkl"):
+                            st.warning("Model SVM belum dilatih. Silakan klik '2. Jalankan Evaluasi LFW (SVM)' pada Modul 4 terlebih dahulu.")
+                        else:
+                            with st.spinner("Mengekstrak fitur 512-D & menguji dengan SVM + EER..."):
+                                out_uji = uji_satu_citra_lfw(item_pilih["path"], app_insight)
+                            if "hasil" in out_uji:
+                                st.write(f"**Detektor:** {out_uji['detektor']} ({out_uji['t_deteksi_ms']} ms)")
+                                df_out = pd.DataFrame.from_dict(out_uji["hasil"], orient="index").reset_index().rename(columns={"index": "Model"})
+                                st.dataframe(df_out, use_container_width=True, hide_index=True)
+                            else:
+                                st.error(out_uji.get("status", "Gagal memproses citra."))
+
+    with tab_uji_oklusi:
+        file_uji = st.file_uploader("Unggah citra uji (.jpg/.png):", type=["jpg", "jpeg", "png"])
+        if file_uji is not None:
+            face_crop, img_pil, det_name, is_oklusi, status_oklusi, detail_oklusi, vektor, durasi = _proses_ekstraksi_lengkap(
+                file_uji, is_mirror=False
+            )
+            if face_crop is None:
+                st.error("Wajah gagal terdeteksi.")
+            else:
+                c1, c2 = st.columns([1, 1.4])
+                with c1:
+                    st.image(img_pil, caption=f"Detektor: {det_name} ({durasi['Deteksi']} ms)", width=260)
+                    st.write(f"**Status Oklusi:** {status_oklusi}")
+                    st.json(detail_oklusi)
+                with c2:
+                    daftar_siswa = db.ambil_semua_siswa()
+                    if daftar_siswa:
+                        tau_aktif = st.session_state["thresh_oklusi"]
+                        ambang = {
+                            "InsightFace": tau_aktif if is_oklusi else st.session_state["thresh_insight"],
+                            "ArcFace": tau_aktif if is_oklusi else st.session_state["thresh_arcface"],
+                            "Facenet512": tau_aktif if is_oklusi else st.session_state["thresh_facenet"],
+                        }
+                        kandidat, lolos, hasil_komp, konsensus, _ = evaluasi_konsensus(
+                            daftar_siswa, vektor, ambang, primary_anchor=st.session_state["primary_anchor"]
+                        )
+                        st.write(f"**Kandidat Terdekat:** {kandidat['nama_siswa'] if kandidat else '-'} | **Hasil:** {'Dikenali' if lolos else 'Ditolak'} ({konsensus})")
+                        st.dataframe(pd.DataFrame.from_dict(hasil_komp, orient="index"), use_container_width=True)
+                    else:
+                        st.info("Daftarkan minimal 1 siswa di Modul 2 untuk melihat skor pencocokan.")
+
 # ============================================================
 # MODUL 6: PENGATURAN AMBANG BATAS
 # ============================================================

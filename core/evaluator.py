@@ -28,18 +28,30 @@ MODELS = ["InsightFace", "ArcFace", "Facenet512"]
 
 def siapkan_dataset_lfw(target_dir="data/lfw_200", seed=42):
     """
-    Mengunduh dataset LFW melalui scikit-learn (tersimpan di lfw_home/lfw_funneled)
+    Mengunduh dataset baseline LFW melalui scikit-learn (lfw_home/lfw_funneled)
     lalu menyalin tepat 200 subjek ke target_dir secara hemat RAM:
     - 100 subjek (min. 7 foto): train_100 (maks. 8 foto), cal_genuine_100 (1 foto), test_genuine_100 (1 foto)
-    - 50 subjek berbeda (min. 1 foto): cal_unknown_50
-    - 50 subjek berbeda (min. 1 foto): test_unknown_50
+    - 50 subjek berbeda: cal_unknown_50
+    - 50 subjek berbeda: test_unknown_50
     """
+    import ssl
+    import urllib.request
+    try:
+        import certifi
+        os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    except ImportError:
+        pass
+
     data_home = get_data_home()
     lfw_funneled_dir = os.path.join(data_home, "lfw_home", "lfw_funneled")
 
     if not os.path.isdir(lfw_funneled_dir):
-        # Pemicu unduhan resmi LFW (~233 MB) dengan hanya memuat kelas >=100 foto ke RAM
-        fetch_lfw_people(min_faces_per_person=100, download_if_missing=True)
+        try:
+            fetch_lfw_people(min_faces_per_person=100, download_if_missing=True)
+        except Exception:
+            ssl._create_default_https_context = ssl._create_unverified_context
+            urllib.request._opener = None
+            fetch_lfw_people(min_faces_per_person=100, download_if_missing=True)
 
     if not os.path.isdir(lfw_funneled_dir):
         raise RuntimeError(f"Direktori LFW tidak ditemukan di: {lfw_funneled_dir}")
@@ -72,17 +84,14 @@ def siapkan_dataset_lfw(target_dir="data/lfw_200", seed=42):
     if os.path.exists(target_dir):
         shutil.rmtree(target_dir)
 
-    subdirs = ["train_100", "cal_genuine_100", "test_genuine_100", "cal_unknown_50", "test_unknown_50"]
-    for sd in subdirs:
+    for sd in ["train_100", "cal_genuine_100", "test_genuine_100", "cal_unknown_50", "test_unknown_50"]:
         os.makedirs(os.path.join(target_dir, sd), exist_ok=True)
 
     total_train, total_cal_gen, total_test_gen = 0, 0, 0
     for subj in subjek_100:
         fotos = list(semua_subjek[subj])
         rng.shuffle(fotos)
-        f_cal = fotos[0]
-        f_test = fotos[1]
-        f_train_list = fotos[2:10]  # maksimal 8 foto per subjek untuk latih SVM
+        f_cal, f_test, f_train_list = fotos[0], fotos[1], fotos[2:10]
 
         for dst_sub, files in [
             ("cal_genuine_100", [f_cal]),
@@ -522,3 +531,67 @@ def jalankan_evaluasi_smk(
     with open(output_json_path, "w", encoding="utf-8") as fs:
         json.dump(hasil_smk, fs, indent=2)
     return hasil_smk
+
+def daftar_sampel_uji_lfw(lfw_root="data/lfw_200"):
+    """Mengambil daftar file uji dari test_genuine_100 (terlatih) & test_unknown_50 (tak terlatih)."""
+    sampel = []
+    for folder_name, status_label in [
+        ("test_genuine_100", "Terlatih (100 Subjek Referensi)"),
+        ("test_unknown_50", "Tidak Terlatih (50 Subjek Asing)"),
+    ]:
+        full = os.path.join(lfw_root, folder_name)
+        if not os.path.isdir(full):
+            continue
+        for subj in sorted(os.listdir(full)):
+            subj_dir = os.path.join(full, subj)
+            if not os.path.isdir(subj_dir):
+                continue
+            for fn in sorted(os.listdir(subj_dir)):
+                if fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                    sampel.append({
+                        "label_asli": subj if folder_name == "test_genuine_100" else f"{subj} (Tak Terlatih)",
+                        "subjek": subj,
+                        "kelompok": status_label,
+                        "path": os.path.join(subj_dir, fn),
+                    })
+    return sampel
+
+
+def uji_satu_citra_lfw(
+    img_path,
+    app_insight,
+    model_dir="data/models_lfw",
+    eval_json_path="data/hasil_evaluasi_lfw.json",
+):
+    """Menguji satu foto dari dataset baseline LFW menggunakan model SVM & tau* EER tersimpan."""
+    res = _ekstrak_satu_citra(img_path, app_insight, ulang_waktu=1)
+    if res is None:
+        return {"status": "Wajah gagal terdeteksi pada citra uji."}
+
+    tau_map = {m: 0.50 for m in MODELS}
+    if os.path.exists(eval_json_path):
+        with open(eval_json_path, "r", encoding="utf-8") as fj:
+            data_eval = json.load(fj)
+            for m in MODELS:
+                if m in data_eval.get("model", {}):
+                    tau_map[m] = data_eval["model"][m].get("tau_eer", 0.50)
+
+    hasil_model = {}
+    for m in MODELS:
+        pkl_path = os.path.join(model_dir, f"svm_lfw_{m}.pkl")
+        if not os.path.exists(pkl_path):
+            hasil_model[m] = {"Prediksi": "Model SVM belum dilatih", "Skor Ketidakpastian": "-", "Tau EER": tau_map[m]}
+            continue
+        clf = joblib.load(pkl_path)
+        pakai_prob = hasattr(clf, "predict_proba") and getattr(clf, "probability", False)
+        kandidat, skor = _skor_ketidakpastian_svm(clf, res["vektor"][m], pakai_prob)
+        pred = kandidat if skor <= tau_map[m] else "Tidak Dikenali"
+        hasil_model[m] = {
+            "Prediksi": pred,
+            "Skor Ketidakpastian": round(skor, 4),
+            "Tau EER": tau_map[m],
+            "Status": "Dikenali" if pred != "Tidak Dikenali" else "Ditolak (Tidak Dikenali)",
+            "Waktu Ekstraksi (ms)": round(res["t_ekstraksi_ms"][m], 2),
+        }
+
+    return {"detektor": res["detector"], "t_deteksi_ms": round(res["t_deteksi_ms"], 2), "hasil": hasil_model}

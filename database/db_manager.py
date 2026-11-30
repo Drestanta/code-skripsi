@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import sqlite3
@@ -7,6 +8,7 @@ import pandas as pd
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_NAME = os.path.join(BASE_DIR, "presensi_smk.db")
+CSV_UJI_NAME = os.path.join(BASE_DIR, "data", "siswa_pgri_uji.csv")
 
 
 def get_connection():
@@ -81,6 +83,32 @@ def init_db():
             facenet_durasi REAL
         )
     """)
+    cursor.execute("PRAGMA table_info(log_komparasi_scan)")
+    kolom_komp = [info[1] for info in cursor.fetchall()]
+    if "mode_oklusi" not in kolom_komp:
+        if "mode_masker" in kolom_komp:
+            cursor.execute("ALTER TABLE log_komparasi_scan RENAME COLUMN mode_masker TO mode_oklusi")
+        else:
+            cursor.execute("ALTER TABLE log_komparasi_scan ADD COLUMN mode_oklusi TEXT NOT NULL DEFAULT 'Normal'")
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS log_pengujian_presensi (
+            id_uji INTEGER PRIMARY KEY AUTOINCREMENT,
+            id_batch TEXT NOT NULL,
+            tanggal TEXT NOT NULL,
+            waktu TEXT NOT NULL,
+            nisn_target TEXT NOT NULL,
+            nama_target TEXT NOT NULL,
+            nisn_teridentifikasi TEXT,
+            nama_teridentifikasi TEXT,
+            hasil TEXT NOT NULL,
+            status_oklusi TEXT NOT NULL,
+            model_digunakan TEXT NOT NULL,
+            skor_jarak REAL,
+            status_konsensus TEXT NOT NULL,
+            detail_model TEXT NOT NULL
+        )
+    """)
 
     conn.commit()
     conn.close()
@@ -145,6 +173,65 @@ def ambil_semua_siswa():
     return daftar_siswa
 
 
+def ambil_siswa_dataset_uji():
+    required_columns = {"nisn", "nama_siswa", "kelas", "jenis_kelamin", "foto_file"}
+    with open(CSV_UJI_NAME, "r", encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
+        if not reader.fieldnames or not required_columns.issubset(reader.fieldnames):
+            raise ValueError(f"CSV dataset harus memiliki kolom: {', '.join(sorted(required_columns))}")
+
+        rows = []
+        seen_nisn = set()
+        for row_number, row in enumerate(reader, start=2):
+            siswa_csv = {key: (row.get(key) or "").strip() for key in required_columns}
+            nisn = siswa_csv["nisn"]
+            if not nisn or not siswa_csv["nama_siswa"] or not siswa_csv["kelas"]:
+                raise ValueError(f"Data NISN, nama, atau kelas kosong pada baris CSV {row_number}")
+            if nisn in seen_nisn:
+                raise ValueError(f"NISN duplikat pada baris CSV {row_number}")
+            foto_path = os.path.abspath(os.path.join(BASE_DIR, "data", siswa_csv["foto_file"]))
+            photo_root = os.path.abspath(os.path.join(BASE_DIR, "data", "siswa_pgri_uji", "foto"))
+            if os.path.commonpath((photo_root, foto_path)) != photo_root:
+                raise ValueError(f"Path foto keluar dari folder dataset pada baris CSV {row_number}")
+            if not os.path.isfile(foto_path):
+                raise FileNotFoundError(f"Foto lokal tidak ditemukan pada baris CSV {row_number}")
+            siswa_csv["foto_file"] = foto_path
+            seen_nisn.add(nisn)
+            rows.append(siswa_csv)
+
+    siswa_terdaftar = {siswa["nisn"]: siswa for siswa in ambil_semua_siswa()}
+    daftar_siswa = []
+    for siswa_csv in rows:
+        siswa_db = siswa_terdaftar.get(siswa_csv["nisn"])
+        if siswa_db is None:
+            daftar_siswa.append(
+                {
+                    "id_siswa": None,
+                    "nisn": siswa_csv["nisn"],
+                    "nama_siswa": siswa_csv["nama_siswa"],
+                    "kelas": siswa_csv["kelas"],
+                    "jenis_kelamin": siswa_csv["jenis_kelamin"],
+                    "foto_file": siswa_csv["foto_file"],
+                    "berkacamata": 0,
+                    "vektor_dict": {},
+                    "foto_blob": None,
+                    "terdaftar": False,
+                }
+            )
+        else:
+            daftar_siswa.append(
+                {
+                    **siswa_db,
+                    "nama_siswa": siswa_csv["nama_siswa"],
+                    "kelas": siswa_csv["kelas"],
+                    "jenis_kelamin": siswa_csv["jenis_kelamin"],
+                    "foto_file": siswa_csv["foto_file"],
+                    "terdaftar": True,
+                }
+            )
+    return daftar_siswa
+
+
 def catat_presensi(id_siswa, nama_siswa, model="InsightFace", skor_jarak=0.0, status_oklusi="Normal", status_konsensus="3/3"):
     conn = get_connection()
     cursor = conn.cursor()
@@ -184,6 +271,68 @@ def ambil_log_presensi_df():
                status_oklusi AS "Status Oklusi", model_digunakan AS "Model Penentu",
                ROUND(skor_jarak, 4) AS "Skor Jarak", status_konsensus AS "Konsensus"
         FROM log_kehadiran ORDER BY id_presensi DESC
+        """,
+        conn,
+    )
+    conn.close()
+    return df
+
+
+def simpan_log_pengujian_csv(id_batch, hasil_pengujian):
+    sekarang = datetime.now()
+    tanggal = sekarang.strftime("%Y-%m-%d")
+    waktu = sekarang.strftime("%H:%M:%S")
+    rows = [
+        (
+            id_batch,
+            tanggal,
+            waktu,
+            hasil["nisn_target"],
+            hasil["nama_target"],
+            hasil["nisn_teridentifikasi"],
+            hasil["nama_teridentifikasi"],
+            hasil["hasil"],
+            hasil["status_oklusi"],
+            hasil["model_digunakan"],
+            hasil["skor_jarak"],
+            hasil["status_konsensus"],
+            json.dumps(hasil["detail_model"], ensure_ascii=False),
+        )
+        for hasil in hasil_pengujian
+    ]
+    conn = get_connection()
+    try:
+        conn.executemany(
+            """
+            INSERT INTO log_pengujian_presensi (
+                id_batch, tanggal, waktu, nisn_target, nama_target,
+                nisn_teridentifikasi, nama_teridentifikasi, hasil,
+                status_oklusi, model_digunakan, skor_jarak,
+                status_konsensus, detail_model
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def ambil_log_pengujian_csv_df():
+    conn = get_connection()
+    df = pd.read_sql_query(
+        """
+        SELECT id_uji AS "ID Uji", id_batch AS "Batch",
+               tanggal AS "Tanggal", waktu AS "Waktu",
+               nisn_target AS "NISN Acuan", nama_target AS "Siswa Diuji",
+               nisn_teridentifikasi AS "NISN Teridentifikasi",
+               nama_teridentifikasi AS "Siswa Teridentifikasi",
+               hasil AS "Hasil Uji", status_oklusi AS "Status Oklusi",
+               model_digunakan AS "Model Penentu",
+               ROUND(skor_jarak, 4) AS "Skor Jarak",
+               status_konsensus AS "Konsensus"
+        FROM log_pengujian_presensi
+        ORDER BY id_uji DESC
         """,
         conn,
     )
