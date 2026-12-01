@@ -1,0 +1,263 @@
+{
+  "rekomendasi_optimal": "InsightFace",
+  "metode_evaluasi": "31 Foto Uji Asli Siswa SMK (Normal) + Simulasi Perturbasi 5 Kondisi Terkontrol (Redup, Backlight, Masker Sintetis, Oklusi Tangan Sintetis, Sudut Miring 15\u00b0)",
+  "jumlah_siswa": 31,
+  "jumlah_sampel_uji": 186,
+  "skor_komposit": {
+    "w=0.7": {
+      "skor": {
+        "InsightFace": 0.7,
+        "ArcFace": 0.2638,
+        "Facenet512": 0.592
+      },
+      "terbaik": "InsightFace"
+    },
+    "w=0.5": {
+      "skor": {
+        "InsightFace": 0.5,
+        "ArcFace": 0.4397,
+        "Facenet512": 0.7086
+      },
+      "terbaik": "Facenet512"
+    },
+    "w=0.9": {
+      "skor": {
+        "InsightFace": 0.9,
+        "ArcFace": 0.0879,
+        "Facenet512": 0.4755
+      },
+      "terbaik": "InsightFace"
+    }
+  },
+  "agregat": [
+    {
+      "Model": "InsightFace",
+      "Tau EER": 0.4,
+      "EER": 0.0,
+      "Akurasi (%)": 87.63,
+      "Presisi Makro (%)": 96.88,
+      "Recall Makro (%)": 84.9,
+      "F1-Score Makro (%)": 90.11,
+      "F1-Score Mikro (%)": 87.63,
+      "Waktu CPU (ms)": 545.9
+    },
+    {
+      "Model": "ArcFace",
+      "Tau EER": 0.5,
+      "EER": 0.0554,
+      "Akurasi (%)": 67.2,
+      "Presisi Makro (%)": 86.92,
+      "Recall Makro (%)": 65.1,
+      "F1-Score Makro (%)": 73.57,
+      "F1-Score Mikro (%)": 67.2,
+      "Waktu CPU (ms)": 347.71
+    },
+    {
+      "Model": "Facenet512",
+      "Tau EER": 0.29,
+      "EER": 0.0328,
+      "Akurasi (%)": 80.65,
+      "Presisi Makro (%)": 86.46,
+      "Recall Makro (%)": 78.12,
+      "F1-Score Makro (%)": 80.47,
+      "F1-Score Mikro (%)": 80.65,
+      "Waktu CPU (ms)": 320.55
+    }
+  ],
+  "per_kondisi": [
+    {
+      "Kondisi": "normal (Tau EER)",
+      "Model": "InsightFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 100.0,
+      "F1-Score Makro (%)": 100.0
+    },
+    {
+      "Kondisi": "normal (Tau EER)",
+      "Model": "ArcFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 87.1,
+      "F1-Score Makro (%)": 82.29
+    },
+    {
+      "Kondisi": "normal (Tau EER)",
+      "Model": "Facenet512",
+      "Jumlah": 31,
+      "Akurasi (%)": 96.77,
+      "F1-Score Makro (%)": 93.75
+    },
+    {
+      "Kondisi": "redup (Tau EER)",
+      "Model": "InsightFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 100.0,
+      "F1-Score Makro (%)": 100.0
+    },
+    {
+      "Kondisi": "redup (Tau EER)",
+      "Model": "ArcFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 93.55,
+      "F1-Score Makro (%)": 89.58
+    },
+    {
+      "Kondisi": "redup (Tau EER)",
+      "Model": "Facenet512",
+      "Jumlah": 31,
+      "Akurasi (%)": 96.77,
+      "F1-Score Makro (%)": 93.75
+    },
+    {
+      "Kondisi": "backlight (Tau EER)",
+      "Model": "InsightFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 100.0,
+      "F1-Score Makro (%)": 100.0
+    },
+    {
+      "Kondisi": "backlight (Tau EER)",
+      "Model": "ArcFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 90.32,
+      "F1-Score Makro (%)": 85.42
+    },
+    {
+      "Kondisi": "backlight (Tau EER)",
+      "Model": "Facenet512",
+      "Jumlah": 31,
+      "Akurasi (%)": 93.55,
+      "F1-Score Makro (%)": 90.62
+    },
+    {
+      "Kondisi": "masker (Tau EER)",
+      "Model": "InsightFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 3.23,
+      "F1-Score Makro (%)": 3.12
+    },
+    {
+      "Kondisi": "masker (Tau EER)",
+      "Model": "ArcFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 3.23,
+      "F1-Score Makro (%)": 3.12
+    },
+    {
+      "Kondisi": "masker (Tau EER)",
+      "Model": "Facenet512",
+      "Jumlah": 31,
+      "Akurasi (%)": 0.0,
+      "F1-Score Makro (%)": 0.0
+    },
+    {
+      "Kondisi": "masker (Adaptif 0.55)",
+      "Model": "InsightFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 41.94,
+      "F1-Score Makro (%)": 40.62
+    },
+    {
+      "Kondisi": "masker (Adaptif 0.55)",
+      "Model": "ArcFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 3.23,
+      "F1-Score Makro (%)": 3.12
+    },
+    {
+      "Kondisi": "masker (Adaptif 0.55)",
+      "Model": "Facenet512",
+      "Jumlah": 31,
+      "Akurasi (%)": 29.03,
+      "F1-Score Makro (%)": 20.68
+    },
+    {
+      "Kondisi": "oklusi_tangan (Tau EER)",
+      "Model": "InsightFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 45.16,
+      "F1-Score Makro (%)": 43.75
+    },
+    {
+      "Kondisi": "oklusi_tangan (Tau EER)",
+      "Model": "ArcFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 19.35,
+      "F1-Score Makro (%)": 18.75
+    },
+    {
+      "Kondisi": "oklusi_tangan (Tau EER)",
+      "Model": "Facenet512",
+      "Jumlah": 31,
+      "Akurasi (%)": 35.48,
+      "F1-Score Makro (%)": 34.38
+    },
+    {
+      "Kondisi": "oklusi_tangan (Adaptif 0.55)",
+      "Model": "InsightFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 83.87,
+      "F1-Score Makro (%)": 81.25
+    },
+    {
+      "Kondisi": "oklusi_tangan (Adaptif 0.55)",
+      "Model": "ArcFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 35.48,
+      "F1-Score Makro (%)": 32.81
+    },
+    {
+      "Kondisi": "oklusi_tangan (Adaptif 0.55)",
+      "Model": "Facenet512",
+      "Jumlah": 31,
+      "Akurasi (%)": 67.74,
+      "F1-Score Makro (%)": 59.38
+    },
+    {
+      "Kondisi": "sudut_miring (Tau EER)",
+      "Model": "InsightFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 96.77,
+      "F1-Score Makro (%)": 93.75
+    },
+    {
+      "Kondisi": "sudut_miring (Tau EER)",
+      "Model": "ArcFace",
+      "Jumlah": 31,
+      "Akurasi (%)": 93.55,
+      "F1-Score Makro (%)": 89.58
+    },
+    {
+      "Kondisi": "sudut_miring (Tau EER)",
+      "Model": "Facenet512",
+      "Jumlah": 31,
+      "Akurasi (%)": 93.55,
+      "F1-Score Makro (%)": 89.58
+    }
+  ],
+  "mcnemar": [
+    {
+      "Pasangan": "InsightFace vs ArcFace",
+      "b": 38,
+      "c": 0,
+      "chi2": 36.0263,
+      "p_value": 0.0,
+      "signifikan": true
+    },
+    {
+      "Pasangan": "InsightFace vs Facenet512",
+      "b": 19,
+      "c": 6,
+      "chi2": 5.76,
+      "p_value": 0.0164,
+      "signifikan": true
+    },
+    {
+      "Pasangan": "ArcFace vs Facenet512",
+      "b": 5,
+      "c": 30,
+      "chi2": 16.4571,
+      "p_value": 0.0,
+      "signifikan": true
+    }
+  ]
+}

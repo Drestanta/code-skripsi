@@ -266,11 +266,20 @@ def ambil_log_presensi_df():
     conn = get_connection()
     df = pd.read_sql_query(
         """
-        SELECT id_presensi AS "ID", nama_siswa AS "Nama Siswa", tanggal AS "Tanggal",
-               waktu_masuk AS "Jam Masuk", status AS "Status",
-               status_oklusi AS "Status Oklusi", model_digunakan AS "Model Penentu",
-               ROUND(skor_jarak, 4) AS "Skor Jarak", status_konsensus AS "Konsensus"
-        FROM log_kehadiran ORDER BY id_presensi DESC
+        SELECT l.id_presensi AS "ID",
+               COALESCE(s.nisn, '-') AS "NISN",
+               l.nama_siswa AS "Nama Siswa",
+               COALESCE(s.kelas, '-') AS "Kelas",
+               l.tanggal AS "Tanggal",
+               l.waktu_masuk AS "Jam Masuk",
+               l.status AS "Status",
+               l.status_oklusi AS "Status Oklusi",
+               l.model_digunakan AS "Model Penentu",
+               ROUND(l.skor_jarak, 4) AS "Skor Jarak",
+               l.status_konsensus AS "Konsensus"
+        FROM log_kehadiran l
+        LEFT JOIN siswa_referensi s ON s.id_siswa = l.id_siswa
+        ORDER BY l.id_presensi DESC
         """,
         conn,
     )
@@ -338,6 +347,53 @@ def ambil_log_pengujian_csv_df():
     )
     conn.close()
     return df
+
+
+def ambil_batch_pengujian_csv_terbaru():
+    """Mengambil seluruh baris dari batch pengujian foto CSV terbaru beserta detail_model JSON."""
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id_batch, tanggal, waktu FROM log_pengujian_presensi ORDER BY id_uji DESC LIMIT 1"
+    )
+    header = cursor.fetchone()
+    if not header:
+        conn.close()
+        return None, None, None, []
+
+    batch_id, tanggal, waktu = header
+    cursor.execute(
+        """
+        SELECT nisn_target, nama_target, nisn_teridentifikasi, nama_teridentifikasi,
+               hasil, status_oklusi, model_digunakan, skor_jarak, status_konsensus, detail_model
+        FROM log_pengujian_presensi
+        WHERE id_batch = ?
+        ORDER BY id_uji ASC
+        """,
+        (batch_id,),
+    )
+    rows = []
+    for r in cursor.fetchall():
+        try:
+            detail_dict = json.loads(r[9]) if r[9] else {}
+        except (TypeError, ValueError):
+            detail_dict = {}
+        rows.append(
+            {
+                "nisn_target": r[0],
+                "nama_target": r[1],
+                "nisn_teridentifikasi": r[2],
+                "nama_teridentifikasi": r[3],
+                "hasil": r[4],
+                "status_oklusi": r[5],
+                "model_digunakan": r[6],
+                "skor_jarak": r[7],
+                "status_konsensus": r[8],
+                "detail_model": detail_dict,
+            }
+        )
+    conn.close()
+    return batch_id, tanggal, waktu, rows
 
 
 def simpan_log_komparasi(data_log):

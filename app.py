@@ -16,8 +16,11 @@ from core.embedding_extractor import (
     ekstrak_insightface,
     inisialisasi_insightface,
 )
+import core.evaluator as evaluator_mod
 from core.evaluator import (
     daftar_sampel_uji_lfw,
+    hitung_metrik_multikelas,
+    hitung_rekomendasi_komposit,
     jalankan_evaluasi_lfw,
     jalankan_evaluasi_smk,
     siapkan_dataset_lfw,
@@ -218,9 +221,8 @@ def proses_ekstraksi_citra(uploaded_file, is_mirror=False):
                 pass
 
     emb_ins, t_ins = ekstrak_insightface(app_insight, img_norm)
-    if emb_ins is None:
-        emb_ins = emb_arc
-        t_ins = t_arc
+    # Jangan mengganti emb_ins yang gagal dengan emb_arc karena berbeda ruang vektor;
+    # consensus_engine sudah memiliki fallback anchor otomatis ke ArcFace bila InsightFace None.
 
     vektor = {
         "InsightFace": emb_ins,
@@ -236,15 +238,17 @@ def proses_ekstraksi_citra(uploaded_file, is_mirror=False):
     return face_crop, img_pil, det_name, is_oklusi, status_oklusi, detail_oklusi, vektor, durasi
 
 
-def jalankan_uji_dataset_csv():
+def jalankan_uji_dataset_csv(catat_ke_log=True):
     dataset_siswa = db.ambil_siswa_dataset_uji()
     daftar_referensi = [siswa for siswa in dataset_siswa if siswa["terdaftar"]]
     batch_id = uuid.uuid4().hex
     hasil_pengujian = []
+    presensi_baru_tercatat = 0
+    presensi_sudah_ada = 0
 
     for siswa in dataset_siswa:
         with open(siswa["foto_file"], "rb") as foto:
-            face_crop, _, _, is_oklusi, status_oklusi, _, vektor, _ = proses_ekstraksi_citra(foto)
+            face_crop, _, _, is_oklusi, status_oklusi, _, vektor, durasi = proses_ekstraksi_citra(foto)
 
         model_penentu = st.session_state["primary_anchor"]
         if face_crop is None:
@@ -287,6 +291,53 @@ def jalankan_uji_dataset_csv():
         else:
             hasil = "Salah Identitas"
 
+        if detail_model.get(model_penentu, {}).get("status") == "Dikenali":
+            model_tercatat = model_penentu
+            jarak_tercatat = detail_model[model_penentu]["jarak"]
+        else:
+            lolos_models = [
+                (mk, mv["jarak"]) for mk, mv in detail_model.items() if mv.get("status") == "Dikenali"
+            ]
+            if lolos_models:
+                best_m, best_j = min(lolos_models, key=lambda x: x[1])
+                model_tercatat = f"Konsensus ({best_m})"
+                jarak_tercatat = best_j
+            else:
+                model_tercatat = model_penentu
+                jarak_tercatat = detail_model.get(model_penentu, {}).get("jarak")
+
+        if catat_ke_log:
+            tgl_str = time.strftime("%Y-%m-%d")
+            jam_str = time.strftime("%H:%M:%S")
+            db.simpan_log_komparasi({
+                "tanggal": tgl_str,
+                "waktu": jam_str,
+                "mode_oklusi": status_oklusi,
+                "siswa_teridentifikasi": lolos["nama_siswa"] if lolos else "Tidak Dikenali",
+                "arcface_status": detail_model.get("ArcFace", {}).get("status", "Ditolak"),
+                "arcface_jarak": detail_model.get("ArcFace", {}).get("jarak", 1.0),
+                "arcface_durasi": durasi.get("ArcFace", 0.0),
+                "insight_status": detail_model.get("InsightFace", {}).get("status", "Ditolak"),
+                "insight_jarak": detail_model.get("InsightFace", {}).get("jarak", 1.0),
+                "insight_durasi": durasi.get("InsightFace", 0.0),
+                "facenet_status": detail_model.get("Facenet512", {}).get("status", "Ditolak"),
+                "facenet_jarak": detail_model.get("Facenet512", {}).get("jarak", 1.0),
+                "facenet_durasi": durasi.get("Facenet512", 0.0),
+            })
+            if hasil == "Dikenali" and lolos is not None and lolos.get("id_siswa") is not None:
+                ok_pres, _ = db.catat_presensi(
+                    id_siswa=lolos["id_siswa"],
+                    nama_siswa=lolos["nama_siswa"],
+                    model=model_tercatat,
+                    skor_jarak=jarak_tercatat if jarak_tercatat is not None else 0.0,
+                    status_oklusi=status_oklusi,
+                    status_konsensus=konsensus,
+                )
+                if ok_pres:
+                    presensi_baru_tercatat += 1
+                else:
+                    presensi_sudah_ada += 1
+
         hasil_pengujian.append(
             {
                 "nisn_target": siswa["nisn"],
@@ -295,15 +346,15 @@ def jalankan_uji_dataset_csv():
                 "nama_teridentifikasi": kandidat["nama_siswa"] if kandidat else None,
                 "hasil": hasil,
                 "status_oklusi": status_oklusi,
-                "model_digunakan": model_penentu,
-                "skor_jarak": detail_model.get(model_penentu, {}).get("jarak"),
+                "model_digunakan": model_tercatat,
+                "skor_jarak": jarak_tercatat,
                 "status_konsensus": konsensus,
                 "detail_model": detail_model,
             }
         )
 
     db.simpan_log_pengujian_csv(batch_id, hasil_pengujian)
-    return batch_id, hasil_pengujian
+    return batch_id, hasil_pengujian, presensi_baru_tercatat, presensi_sudah_ada
 
 
 # ============================================================
@@ -320,9 +371,11 @@ with st.sidebar:
         "Registrasi Siswa Baru",
         "Data Siswa & Log Kehadiran",
         "Laporan Evaluasi Skripsi",
-        "Pengujian Kondisi & LFW",
+        "Simulasi & Demo Uji Satuan",
         "Pengaturan Sistem",
     ]
+    if st.session_state.get("menu") == "Pengujian Kondisi & LFW":
+        st.session_state["menu"] = "Simulasi & Demo Uji Satuan"
     for m in daftar_menu:
         is_active = st.session_state["menu"] == m
         if st.button(m, key=f"nav_btn_{m}", use_container_width=True, type="primary" if is_active else "secondary"):
@@ -393,11 +446,27 @@ if menu == "Presensi Siswa":
                     jam_str = time.strftime("%H:%M:%S")
 
                     if lolos is not None:
+                        if hasil_komp.get(anchor, {}).get("status") == "Dikenali":
+                            model_tercatat = anchor
+                            jarak_tercatat = hasil_komp[anchor]["jarak"]
+                        else:
+                            model_lolos_list = [
+                                (m_k, m_v["jarak"])
+                                for m_k, m_v in hasil_komp.items()
+                                if m_v.get("status") == "Dikenali"
+                            ]
+                            if model_lolos_list:
+                                best_m, best_j = min(model_lolos_list, key=lambda x: x[1])
+                                model_tercatat = f"Konsensus ({best_m})"
+                                jarak_tercatat = best_j
+                            else:
+                                model_tercatat = anchor
+                                jarak_tercatat = hasil_komp.get(anchor, {}).get("jarak", 1.0)
                         sukses, pesan = db.catat_presensi(
                             id_siswa=lolos["id_siswa"],
                             nama_siswa=lolos["nama_siswa"],
-                            model=anchor,
-                            skor_jarak=hasil_komp[anchor]["jarak"],
+                            model=model_tercatat,
+                            skor_jarak=jarak_tercatat,
                             status_oklusi=status_oklusi,
                             status_konsensus=konsensus,
                         )
@@ -479,7 +548,10 @@ elif menu == "Registrasi Siswa Baru":
         st.markdown('<div class="dark-panel">', unsafe_allow_html=True)
         nisn = st.text_input("Kode Subjek / NISN:", placeholder="Contoh: Siswa-01 atau 0071234567")
         nama = st.text_input("Nama Lengkap Siswa:")
-        kelas = st.selectbox("Tingkat Kelas:", ["X RPL", "XI RPL", "XII RPL", "X TKJ", "XI TKJ", "XII TKJ", "XI BD", "XII BD"])
+        kelas = st.selectbox(
+            "Tingkat Kelas:",
+            ["X RPL", "XI RPL", "XII RPL", "X TKJ", "XI TKJ", "XII TKJ", "X BD", "XI BD", "XII BD", "X MPLB", "XI MPLB", "XII MPLB"],
+        )
         berkacamata = st.checkbox("Siswa mengenakan kacamata sehari-hari")
         metode = st.radio("Metode Pengambilan:", ["Kamera Laptop / HP", "Unggah Berkas"], horizontal=True)
         foto_daftar = st.camera_input("Ambil foto:") if metode == "Kamera Laptop / HP" else st.file_uploader("Pilih file foto frontal:", type=["jpg", "jpeg", "png"])
@@ -513,7 +585,10 @@ elif menu == "Registrasi Siswa Baru":
                         nisn=nisn, nama_siswa=nama, kelas=kelas, vektor_dict=vektor,
                         berkacamata=1 if berkacamata else 0, foto_bytes=foto_daftar.getvalue(),
                     )
-                    st.success(pesan) if sukses else st.error(pesan)
+                    if sukses:
+                        st.success(pesan)
+                    else:
+                        st.error(pesan)
 
 # ============================================================
 # 3. MODUL DATA SISWA & LOG KEHADIRAN
@@ -590,9 +665,15 @@ elif menu == "Data Siswa & Log Kehadiran":
                 hide_index=True,
             )
 
+            catat_ke_log_csv = st.checkbox(
+                "Catat hasil pengujian yang dikenali ke Log Kehadiran Harian & Riwayat Pemindaian",
+                value=True,
+            )
             if st.button("Uji Semua Foto CSV", type="primary"):
                 with st.spinner("Mengekstrak wajah dan mencocokkan foto CSV dengan database..."):
-                    batch_id, hasil_pengujian = jalankan_uji_dataset_csv()
+                    batch_id, hasil_pengujian, pres_baru, pres_ada = jalankan_uji_dataset_csv(
+                        catat_ke_log=catat_ke_log_csv
+                    )
                 st.session_state["ringkasan_uji_dataset_csv"] = {
                     "batch_id": batch_id,
                     "dikenali": sum(h["hasil"] == "Dikenali" for h in hasil_pengujian),
@@ -600,16 +681,24 @@ elif menu == "Data Siswa & Log Kehadiran":
                     "ditolak": sum(h["hasil"] == "Ditolak" for h in hasil_pengujian),
                     "belum_terdaftar": sum(h["hasil"] == "NISN Belum Terdaftar" for h in hasil_pengujian),
                     "wajah_tidak_terdeteksi": sum(h["hasil"] == "Wajah Tidak Terdeteksi" for h in hasil_pengujian),
+                    "presensi_baru": pres_baru,
+                    "presensi_sudah_ada": pres_ada,
                 }
                 st.rerun()
 
             ringkasan = st.session_state.get("ringkasan_uji_dataset_csv")
             if ringkasan:
+                info_pres = ""
+                if "presensi_baru" in ringkasan:
+                    info_pres = (
+                        f" | Log Kehadiran: {ringkasan['presensi_baru']} baru dicatat, "
+                        f"{ringkasan['presensi_sudah_ada']} sudah tercatat hari ini."
+                    )
                 st.success(
                     f"Batch {ringkasan['batch_id']}: {ringkasan['dikenali']} dikenali benar, "
                     f"{ringkasan['salah_identitas']} salah identitas, {ringkasan['ditolak']} ditolak, "
                     f"{ringkasan['belum_terdaftar']} belum terdaftar, "
-                    f"{ringkasan['wajah_tidak_terdeteksi']} wajah tidak terdeteksi."
+                    f"{ringkasan['wajah_tidak_terdeteksi']} wajah tidak terdeteksi.{info_pres}"
                 )
 
             df_uji = db.ambil_log_pengujian_csv_df()
@@ -642,7 +731,7 @@ elif menu == "Laporan Evaluasi Skripsi":
     tab_lfw, tab_smk, tab_live = st.tabs([
         "Jalur 1: Dataset Baseline LFW (SVM)",
         "Jalur 2: Dataset Siswa SMK & Rekomendasi",
-        "Riwayat Pemindaian Langsung",
+        "Komparasi & Riwayat Pemindaian Langsung",
     ])
 
     with tab_lfw:
@@ -671,50 +760,640 @@ elif menu == "Laporan Evaluasi Skripsi":
             st.dataframe(df_lfw, use_container_width=True, hide_index=True)
 
     with tab_smk:
-        smk_dir = st.text_input("Direktori Dataset Siswa SMK:", value="data/smk_dataset")
-        if st.button("Jalankan Evaluasi Dataset Siswa SMK", type="primary"):
-            with st.spinner("Mengevaluasi 30 siswa SMK (EER, kondisi/oklusi, waktu CPU, McNemar, Skor S)..."):
-                res_smk = jalankan_evaluasi_smk(smk_dir, app_insight, output_json_path=eval_smk_path)
-            if "rekomendasi_optimal" in res_smk:
-                st.success(f"Rekomendasi Model Optimal: {res_smk['rekomendasi_optimal']}")
+        st.markdown("##### Jalur 2A — Evaluasi Otomatis 31 Siswa SMK (CSV) + Simulasi 6 Kondisi Terkontrol")
+        st.caption(
+            "Cocok bila foto uji siswa SMK yang tersedia seluruhnya dalam kondisi normal (`data/siswa_pgri_uji.csv`). "
+            "Sistem menguji foto asli (**normal**) ditambah **5 simulasi terkontrol** (**redup**, **backlight**, "
+            "**masker sintetis**, **oklusi tangan sintetis**, **sudut miring 15°**) terhadap embedding referensi SQLite — "
+            "menghasilkan kalibrasi EER, Akurasi/Presisi/Recall/F1 (%), Uji McNemar, dan Skor Komposit."
+        )
+        if st.button("Jalankan Evaluasi SMK (Siswa CSV + Simulasi 6 Kondisi)", type="primary"):
+            import importlib
+            if not hasattr(evaluator_mod, "jalankan_evaluasi_smk_csv_simulasi"):
+                evaluator_mod = importlib.reload(evaluator_mod)
+            try:
+                dataset_smk_csv = db.ambil_siswa_dataset_uji()
+            except (OSError, ValueError) as err_csv:
+                st.error(f"Gagal membaca CSV uji siswa SMK: {err_csv}")
             else:
-                st.warning(res_smk.get("status", "Gagal memuat data SMK."))
+                prog_bar = st.progress(0.0, text="Memulai evaluasi 6 kondisi siswa SMK...")
+
+                def _upd_prog(frac, msg):
+                    prog_bar.progress(min(1.0, max(0.0, float(frac))), text=msg)
+
+                res_smk_sim = evaluator_mod.jalankan_evaluasi_smk_csv_simulasi(
+                    dataset_smk_csv,
+                    app_insight,
+                    output_json_path=eval_smk_path,
+                    progress_callback=_upd_prog,
+                )
+                prog_bar.empty()
+                if "rekomendasi_optimal" in res_smk_sim:
+                    st.success(f"Evaluasi selesai! Rekomendasi Model Optimal (w=0,7): **{res_smk_sim['rekomendasi_optimal']}**")
+                else:
+                    st.warning(res_smk_sim.get("status", "Gagal menjalankan evaluasi simulasi SMK."))
+
+        with st.expander("Jalur 2B — Evaluasi dari Folder Kondisi Asli Terpisah (opsional: data/smk_dataset)", expanded=False):
+            smk_dir = st.text_input("Direktori Dataset Siswa SMK:", value="data/smk_dataset")
+            if st.button("Jalankan Evaluasi Folder data/smk_dataset", type="secondary"):
+                with st.spinner("Mengevaluasi dataset folder siswa SMK (EER, kondisi/oklusi, waktu CPU, McNemar, Skor S)..."):
+                    res_smk = jalankan_evaluasi_smk(smk_dir, app_insight, output_json_path=eval_smk_path)
+                if "rekomendasi_optimal" in res_smk:
+                    st.success(f"Rekomendasi Model Optimal: {res_smk['rekomendasi_optimal']}")
+                else:
+                    st.warning(res_smk.get("status", "Gagal memuat data SMK."))
 
         if os.path.exists(eval_smk_path):
             with open(eval_smk_path, "r", encoding="utf-8") as fs:
                 hasil_smk = json.load(fs)
             st.success(f"Rekomendasi Model Optimal (w=0,7): **{hasil_smk.get('rekomendasi_optimal', '-')}**")
+            if hasil_smk.get("metode_evaluasi"):
+                st.caption(f"Metode Evaluasi: {hasil_smk['metode_evaluasi']}")
             if "agregat" in hasil_smk:
-                st.subheader("Hasil Agregat Subset Uji Akhir (180 Citra)")
+                jml_uji_lbl = hasil_smk.get("jumlah_sampel_uji", "-")
+                st.subheader(f"Hasil Agregat Evaluasi Siswa SMK ({jml_uji_lbl} Citra Uji)")
                 st.dataframe(pd.DataFrame(hasil_smk["agregat"]), use_container_width=True, hide_index=True)
             if "per_kondisi" in hasil_smk:
-                st.subheader("Analisis per Kondisi Visual, Oklusi, & Kacamata")
+                st.subheader("Analisis Ketahanan per Kondisi Visual & Oklusi")
                 st.dataframe(pd.DataFrame(hasil_smk["per_kondisi"]), use_container_width=True, hide_index=True)
             if "mcnemar" in hasil_smk:
                 st.subheader("Uji Statistik McNemar (Koreksi Bonferroni α' = 0,0167)")
                 st.dataframe(pd.DataFrame(hasil_smk["mcnemar"]), use_container_width=True, hide_index=True)
         else:
-            st.info("Belum ada hasil evaluasi SMK (`data/hasil_evaluasi.json`).")
+            st.info("Belum ada hasil evaluasi SMK (`data/hasil_evaluasi.json`). Klik tombol **Jalankan Evaluasi SMK (Siswa CSV + Simulasi 6 Kondisi)** di atas untuk menghasilkan laporan lengkap.")
 
     with tab_live:
-        df_komp = db.ambil_log_komparasi_df()
-        st.dataframe(df_komp, use_container_width=True, hide_index=True) if len(df_komp) > 0 else st.info("Belum ada riwayat pemindaian.")
+        st.markdown("### Laporan Komparasi & Rekomendasi Model AI (BAB IV)")
+        st.caption(
+            "Menjawab evaluasi **Akurasi, Presisi, Recall, dan F1-Score (%)** pada data siswa SMK, "
+            "**Ketahanan (Robustness) Tertinggi (%)**, serta **Model Paling Optimal (%)** untuk "
+            "InsightFace (`buffalo_l` ONNX), ArcFace (DeepFace), dan FaceNet-512 (DeepFace)."
+        )
 
+        df_komp = db.ambil_log_komparasi_df()
+        if not hasattr(db, "ambil_batch_pengujian_csv_terbaru"):
+            import importlib
+            db = importlib.reload(db)
+        batch_csv_id, batch_csv_tgl, batch_csv_wkt, batch_csv_rows = db.ambil_batch_pengujian_csv_terbaru()
+        data_lfw_live = None
+        hasil_smk_live = None
+        if os.path.exists(eval_lfw_path):
+            try:
+                with open(eval_lfw_path, "r", encoding="utf-8") as fl_live:
+                    data_lfw_live = json.load(fl_live)
+            except (OSError, ValueError):
+                data_lfw_live = None
+        if os.path.exists(eval_smk_path):
+            try:
+                with open(eval_smk_path, "r", encoding="utf-8") as fs_live:
+                    hasil_smk_live = json.load(fs_live)
+            except (OSError, ValueError):
+                hasil_smk_live = None
+
+        lfw_models = data_lfw_live.get("model", {}) if data_lfw_live else {}
+        model_keys = ["InsightFace", "ArcFace", "Facenet512"]
+        model_labels = {
+            "InsightFace": "InsightFace",
+            "ArcFace": "ArcFace",
+            "Facenet512": "FaceNet-512",
+        }
+
+        # ------------------------------------------------------------
+        # HITUNG METRIK SISWA SMK: Prioritas 1 = hasil_evaluasi.json (Jalur 2),
+        # Prioritas 2 = Batch Pengujian Foto CSV Siswa SMK terbaru (log_pengujian_presensi)
+        # ------------------------------------------------------------
+        sumber_smk = None
+        smk_metrics_per_model = {}
+        smk_rows_table = []
+        kondisi_rows_table = []
+        ketahanan_score_map = {}
+        ketahanan_detail_map = {}
+        komposit_res = None
+        sumber_waktu_komposit = ""
+
+        if hasil_smk_live and hasil_smk_live.get("agregat"):
+            sumber_smk = "Evaluasi Dataset Siswa SMK Multi-Kondisi (`data/hasil_evaluasi.json`)"
+            for row in hasil_smk_live["agregat"]:
+                m_key = row["Model"]
+                smk_metrics_per_model[m_key] = {
+                    "akurasi": float(row.get("Akurasi (%)", 0.0)),
+                    "presisi_makro": float(row.get("Presisi Makro (%)", 0.0)),
+                    "recall_makro": float(row.get("Recall Makro (%)", 0.0)),
+                    "f1_makro": float(row.get("F1-Score Makro (%)", 0.0)),
+                    "f1_mikro": float(row.get("F1-Score Mikro (%)", 0.0)),
+                    "waktu_ms": float(row.get("Waktu CPU (ms)", 0.0)),
+                    "eer": row.get("EER", "-"),
+                }
+                smk_rows_table.append({
+                    "Model": model_labels.get(m_key, m_key),
+                    "Akurasi (%)": f"{row.get('Akurasi (%)', 0.0):.2f}%",
+                    "Presisi Makro (%)": f"{row.get('Presisi Makro (%)', 0.0):.2f}%",
+                    "Recall Makro (%)": f"{row.get('Recall Makro (%)', 0.0):.2f}%",
+                    "F1-Score Makro (%)": f"{row.get('F1-Score Makro (%)', 0.0):.2f}%",
+                    "F1-Score Mikro (%)": f"{row.get('F1-Score Mikro (%)', 0.0):.2f}%",
+                    "EER": f"{row.get('EER', 0.0):.4f}",
+                    "Waktu CPU (ms)": f"{row.get('Waktu CPU (ms)', 0.0):.1f} ms",
+                })
+
+            per_kond_raw = hasil_smk_live.get("per_kondisi", [])
+            for rk in per_kond_raw:
+                kondisi_rows_table.append({
+                    "Kondisi / Atribut": rk["Kondisi"],
+                    "Model": model_labels.get(rk["Model"], rk["Model"]),
+                    "Jumlah Sampel": rk["Jumlah"],
+                    "Tingkat Keberhasilan (%)": f"{rk['Akurasi (%)']:.2f}%",
+                    "F1-Score Makro (%)": f"{rk['F1-Score Makro (%)']:.2f}%",
+                })
+
+            for m_key in model_keys:
+                sub_sulit = [
+                    rk["Akurasi (%)"]
+                    for rk in per_kond_raw
+                    if rk["Model"] == m_key and not str(rk["Kondisi"]).lower().startswith("normal")
+                ]
+                if not sub_sulit:
+                    sub_sulit = [rk["Akurasi (%)"] for rk in per_kond_raw if rk["Model"] == m_key]
+                rata_tahan = float(np.mean(sub_sulit)) if sub_sulit else smk_metrics_per_model.get(m_key, {}).get("akurasi", 0.0)
+                ketahanan_score_map[m_key] = round(rata_tahan, 2)
+                ketahanan_detail_map[m_key] = f"Rerata keberhasilan kondisi menantang/oklusi: {rata_tahan:.2f}%"
+
+            komposit_res = hasil_smk_live.get("skor_komposit")
+            sumber_waktu_komposit = "F1-Score Makro & Waktu CPU Evaluasi SMK"
+
+        elif batch_csv_rows:
+            sumber_smk = (
+                f"Pengujian Batch Foto Siswa SMK CSV (`{len(batch_csv_rows)} siswa`, "
+                f"batch `{batch_csv_id[:8]}` pada {batch_csv_tgl} {batch_csv_wkt})"
+            )
+            valid_csv_rows = [r for r in batch_csv_rows if r["hasil"] != "NISN Belum Terdaftar"]
+            for m_key in model_keys:
+                y_true, y_pred, dists = [], [], []
+                per_kond_map = {}
+                for r in valid_csv_rows:
+                    dm = r["detail_model"]
+                    st_m = dm.get(m_key, {}).get("status", "Ditolak")
+                    jarak_m = dm.get(m_key, {}).get("jarak")
+                    if jarak_m is not None:
+                        dists.append(float(jarak_m))
+                    pred_nisn = r["nisn_teridentifikasi"] if (st_m == "Dikenali" and r["nisn_teridentifikasi"]) else "Tidak Dikenali"
+                    y_true.append(r["nisn_target"])
+                    y_pred.append(pred_nisn)
+                    kond = r["status_oklusi"] or "Normal"
+                    per_kond_map.setdefault(kond, ([], []))
+                    per_kond_map[kond][0].append(r["nisn_target"])
+                    per_kond_map[kond][1].append(pred_nisn)
+
+                met = hitung_metrik_multikelas(y_true, y_pred) if y_true else {
+                    "akurasi": 0.0, "presisi_makro": 0.0, "recall_makro": 0.0, "f1_makro": 0.0, "f1_mikro": 0.0
+                }
+                rerata_jarak = float(np.mean(dists)) if dists else 0.0
+                waktu_ref = float(lfw_models.get(m_key, {}).get("rerata_waktu_uji_ms", 0.0))
+                smk_metrics_per_model[m_key] = {
+                    **met,
+                    "rerata_jarak": round(rerata_jarak, 4),
+                    "waktu_ms": waktu_ref,
+                }
+                smk_rows_table.append({
+                    "Model": model_labels[m_key],
+                    "Akurasi (%)": f"{met['akurasi']:.2f}%",
+                    "Presisi Makro (%)": f"{met['presisi_makro']:.2f}%",
+                    "Recall Makro (%)": f"{met['recall_makro']:.2f}%",
+                    "F1-Score Makro (%)": f"{met['f1_makro']:.2f}%",
+                    "F1-Score Mikro (%)": f"{met['f1_mikro']:.2f}%",
+                    "Rerata Jarak Kosinus": f"{rerata_jarak:.4f}",
+                })
+
+                # Breakdown per kondisi oklusi
+                skor_non_normal = []
+                for kond_lbl, (yt_k, yp_k) in per_kond_map.items():
+                    met_k = hitung_metrik_multikelas(yt_k, yp_k)
+                    benar_k = sum(a == b for a, b in zip(yt_k, yp_k))
+                    kondisi_rows_table.append({
+                        "Kondisi / Atribut": kond_lbl,
+                        "Model": model_labels[m_key],
+                        "Jumlah Sampel": f"{benar_k}/{len(yt_k)}",
+                        "Tingkat Keberhasilan (%)": f"{met_k['akurasi']:.2f}%",
+                        "F1-Score Makro (%)": f"{met_k['f1_makro']:.2f}%",
+                    })
+                    if kond_lbl.lower() != "normal":
+                        skor_non_normal.append(met_k["akurasi"])
+
+                # Hitung skor ketahanan objektif: kondisi oklusi SMK + penolakan impostor LFW (jika ada) + penolakan scan asing
+                komponen_tahan = []
+                ket_parts = []
+                if skor_non_normal:
+                    okl_smk = float(np.mean(skor_non_normal))
+                    komponen_tahan.append(okl_smk)
+                    ket_parts.append(f"Oklusi SMK {okl_smk:.1f}%")
+                else:
+                    komponen_tahan.append(met["akurasi"])
+                    ket_parts.append(f"SMK {met['akurasi']:.1f}%")
+
+                if m_key in lfw_models:
+                    tolak_lfw = float(lfw_models[m_key].get("penolakan_tak_terlatih_persen", 0.0))
+                    komponen_tahan.append(tolak_lfw)
+                    ket_parts.append(f"Penolakan Impostor LFW {tolak_lfw:.1f}%")
+
+                if len(df_komp) > 0:
+                    df_asing = df_komp[df_komp["Siswa Teridentifikasi"] == "Tidak Dikenali"]
+                    if len(df_asing) > 0:
+                        col_st = f"{model_labels[m_key]} Status"
+                        tolak_live = float((df_asing[col_st] == "Ditolak").mean() * 100.0)
+                        komponen_tahan.append(tolak_live)
+                        ket_parts.append(f"Tolak Wajah Asing Langsung {tolak_live:.1f}%")
+
+                ketahanan_score_map[m_key] = round(float(np.mean(komponen_tahan)), 2)
+                ketahanan_detail_map[m_key] = " | ".join(ket_parts)
+
+            # Tambahkan baris Konsensus 3 Model pada tabel metrik SMK
+            yt_kons = [r["nisn_target"] for r in valid_csv_rows]
+            yp_kons = [
+                r["nisn_teridentifikasi"] if (r["hasil"] == "Dikenali" and r["nisn_teridentifikasi"]) else "Tidak Dikenali"
+                for r in valid_csv_rows
+            ]
+            if yt_kons:
+                met_kons = hitung_metrik_multikelas(yt_kons, yp_kons)
+                smk_rows_table.append({
+                    "Model": "Konsensus 3 Model (Sistem)",
+                    "Akurasi (%)": f"{met_kons['akurasi']:.2f}%",
+                    "Presisi Makro (%)": f"{met_kons['presisi_makro']:.2f}%",
+                    "Recall Makro (%)": f"{met_kons['recall_makro']:.2f}%",
+                    "F1-Score Makro (%)": f"{met_kons['f1_makro']:.2f}%",
+                    "F1-Score Mikro (%)": f"{met_kons['f1_mikro']:.2f}%",
+                    "Rerata Jarak Kosinus": "-",
+                })
+
+            # Hitung skor komposit S (w=0.7, 0.5, 0.9) dari F1-Score aktual + latensi CPU
+            f1_for_komp = {}
+            waktu_for_komp = {}
+            for m_key in model_keys:
+                f1_smk_val = smk_metrics_per_model[m_key]["f1_makro"]
+                if m_key in lfw_models:
+                    f1_lfw_val = float(lfw_models[m_key].get("f1_makro", f1_smk_val))
+                    f1_for_komp[m_key] = round((f1_smk_val + f1_lfw_val) / 2.0, 2)
+                    waktu_for_komp[m_key] = float(lfw_models[m_key].get("rerata_waktu_uji_ms", 1.0))
+                    sumber_waktu_komposit = "Gabungan F1 Makro SMK & LFW serta Rerata Waktu Uji CPU LFW"
+                else:
+                    f1_for_komp[m_key] = f1_smk_val
+                    col_ms = f"{model_labels[m_key]} ms"
+                    waktu_for_komp[m_key] = (
+                        float(df_komp[col_ms].dropna().mean())
+                        if len(df_komp) > 0 and not df_komp[col_ms].dropna().empty
+                        else 1.0
+                    )
+                    sumber_waktu_komposit = "F1 Makro SMK CSV & Rerata Waktu Pemindaian Langsung"
+            komposit_res = hitung_rekomendasi_komposit(f1_for_komp, waktu_for_komp, w_list=(0.7, 0.5, 0.9))
+
+        # Statistik pemindaian langsung (log_komparasi_scan)
+        total_scan = len(df_komp)
+        ins_ms = float(df_komp["InsightFace ms"].dropna().mean()) if total_scan > 0 and not df_komp["InsightFace ms"].dropna().empty else 0.0
+        arc_ms = float(df_komp["ArcFace ms"].dropna().mean()) if total_scan > 0 and not df_komp["ArcFace ms"].dropna().empty else 0.0
+        fn_ms = float(df_komp["FaceNet-512 ms"].dropna().mean()) if total_scan > 0 and not df_komp["FaceNet-512 ms"].dropna().empty else 0.0
+
+        # Tentukan pemenang untuk 3 pertanyaan utama skripsi
+        best_optimal_key = (
+            komposit_res["w=0.7"]["terbaik"]
+            if komposit_res and "w=0.7" in komposit_res
+            else (data_lfw_live.get("model_terbaik_lfw") if data_lfw_live else "InsightFace")
+        )
+        best_optimal_skor = (
+            komposit_res["w=0.7"]["skor"].get(best_optimal_key, 0.0) * 100.0
+            if komposit_res and "w=0.7" in komposit_res
+            else 0.0
+        )
+        best_tahan_key = max(ketahanan_score_map, key=ketahanan_score_map.get) if ketahanan_score_map else best_optimal_key
+        best_tahan_pct = ketahanan_score_map.get(best_tahan_key, 0.0)
+
+        best_f1_key = (
+            max(
+                smk_metrics_per_model,
+                key=lambda k: (smk_metrics_per_model[k]["f1_makro"], smk_metrics_per_model[k]["akurasi"], lfw_models.get(k, {}).get("f1_makro", 0.0)),
+            )
+            if smk_metrics_per_model
+            else best_optimal_key
+        )
+        best_f1_val = smk_metrics_per_model.get(best_f1_key, {}).get("f1_makro", 0.0)
+        best_acc_val = smk_metrics_per_model.get(best_f1_key, {}).get("akurasi", 0.0)
+
+        # Banner Jawaban Utama Rumusan Masalah
+        ringkasan_optimal_html = (
+            f"Sumber Evaluasi SMK Aktif: <b>{sumber_smk}</b>.<br>"
+            if sumber_smk
+            else "Belum ada data pengujian SMK. Jalankan <b>Uji Semua Foto CSV</b> atau <b>Evaluasi Dataset Siswa SMK</b>.<br>"
+        )
+        st.markdown(f"""
+            <div class="dark-panel" style="border-left: 5px solid #10b981; background: linear-gradient(135deg, rgba(6, 78, 59, 0.35), rgba(15, 23, 42, 0.9));">
+                <div style="font-size: 1.15rem; font-weight: 800; color: #ffffff;">
+                    Model Paling Optimal: {model_labels.get(best_optimal_key, best_optimal_key)}
+                    {f"(Skor Komposit w=0,7: {best_optimal_skor:.1f}%)" if komposit_res else ""}
+                </div>
+                <div style="font-size: 0.88rem; color: #cbd5e1; margin-top: 0.5rem; line-height: 1.65;">
+                    {ringkasan_optimal_html}
+                    <b>Ketahanan (Robustness) Tertinggi:</b> <b>{model_labels.get(best_tahan_key, best_tahan_key)}</b>
+                    ({best_tahan_pct:.2f}% — {ketahanan_detail_map.get(best_tahan_key, 'berdasarkan evaluasi oklusi & open-set')}).
+                </div>
+            </div>
+        """, unsafe_allow_html=True)
+
+        k_top1, k_top2, k_top3 = st.columns(3)
+        k_top1.metric(
+            "Model Paling Optimal (w=0,7)",
+            model_labels.get(best_optimal_key, best_optimal_key),
+            f"Skor Komposit {best_optimal_skor:.1f}%" if komposit_res else "Menunggu evaluasi",
+        )
+        k_top2.metric(
+            "Ketahanan Tertinggi (Robustness)",
+            model_labels.get(best_tahan_key, best_tahan_key),
+            f"Skor Ketahanan {best_tahan_pct:.2f}%" if ketahanan_score_map else "Menunggu evaluasi",
+        )
+        k_top3.metric(
+            "Performa Tertinggi Data Siswa SMK",
+            model_labels.get(best_f1_key, best_f1_key),
+            f"Akurasi {best_acc_val:.2f}% | F1 {best_f1_val:.2f}%" if smk_metrics_per_model else "Menunggu evaluasi",
+        )
+
+        # ------------------------------------------------------------
+        # BAGIAN 1: AKURASI, PRESISI, RECALL, F1-SCORE (%) DATA SISWA SMK
+        # ------------------------------------------------------------
+        st.markdown("#### 1. Evaluasi Akurasi, Presisi, Recall & F1-Score (%) pada Data Siswa SMK")
+        if smk_metrics_per_model:
+            c_m1, c_m2, c_m3 = st.columns(3)
+            for col_w, m_key in zip([c_m1, c_m2, c_m3], model_keys):
+                met_m = smk_metrics_per_model[m_key]
+                col_w.metric(
+                    f"Akurasi {model_labels[m_key]} (SMK)",
+                    f"{met_m['akurasi']:.2f}%",
+                    f"Presisi {met_m['presisi_makro']:.1f}% | Recall {met_m['recall_makro']:.1f}% | F1 {met_m['f1_makro']:.1f}%",
+                )
+
+            df_smk_tbl = pd.DataFrame(smk_rows_table)
+            st.dataframe(df_smk_tbl, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Unduh Tabel Metrik SMK (.CSV)",
+                df_smk_tbl.to_csv(index=False).encode("utf-8"),
+                file_name=f"Metrik_Evaluasi_SMK_{time.strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                type="secondary",
+            )
+            if not hasil_smk_live:
+                st.info(
+                    "Metrik di atas dihitung dari **batch pengujian foto siswa SMK CSV terbaru** "
+                    f"({len(batch_csv_rows)} siswa di `log_pengujian_presensi`). Untuk evaluasi 6 variasi kondisi lengkap "
+                    "(`normal`, `redup`, `backlight`, `masker`, `oklusi_tangan`, `sudut_miring`) beserta uji McNemar, "
+                    "lengkapi folder `data/smk_dataset/` lalu jalankan **Evaluasi Dataset Siswa SMK** di Tab 2."
+                )
+        else:
+            st.warning("Belum ada data evaluasi siswa SMK. Jalankan **Uji Semua Foto CSV** (Modul 3) atau **Evaluasi Dataset Siswa SMK** (Tab 2).")
+
+        # ------------------------------------------------------------
+        # BAGIAN 2: KETAHANAN (ROBUSTNESS) PER KONDISI & OPEN-SET (%)
+        # ------------------------------------------------------------
+        st.markdown("#### 2. Analisis Ketahanan (Robustness) per Kondisi Visual, Oklusi & Impostor (%)")
+        if ketahanan_score_map:
+            ringkas_tahan = []
+            for m_key in model_keys:
+                row_t = {
+                    "Model": model_labels[m_key],
+                    "Skor Ketahanan Gabungan (%)": f"{ketahanan_score_map[m_key]:.2f}%",
+                    "Rincian Ketahanan": ketahanan_detail_map.get(m_key, "-"),
+                }
+                if m_key in lfw_models:
+                    row_t["Penolakan Impostor LFW (%)"] = f"{lfw_models[m_key].get('penolakan_tak_terlatih_persen', 0.0):.2f}%"
+                    row_t["EER LFW"] = f"{lfw_models[m_key].get('eer', 0.0):.4f}"
+                ringkas_tahan.append(row_t)
+            st.dataframe(pd.DataFrame(ringkas_tahan), use_container_width=True, hide_index=True)
+
+        if kondisi_rows_table:
+            st.caption("Rincian tingkat keberhasilan (%) setiap model berdasarkan kondisi visual/oklusi pada pengujian siswa SMK:")
+            st.dataframe(pd.DataFrame(kondisi_rows_table), use_container_width=True, hide_index=True)
+
+        # ------------------------------------------------------------
+        # BAGIAN 3: PENENTUAN MODEL PALING OPTIMAL (SKOR KOMPOSIT %)
+        # ------------------------------------------------------------
+        st.markdown("#### 3. Penentuan Model Paling Optimal — Skor Komposit (%)")
+        if komposit_res:
+            st.caption(
+                f"Formula $S = w \\times F1_{{\\text{{norm}}}} + (1 - w) \\times (1 - t_{{\\text{{norm}}}})$ "
+                f"dinyatakan dalam persen (0%–100%). Basis perhitungan: **{sumber_waktu_komposit}**."
+            )
+            komp_rows = []
+            for m_key in model_keys:
+                komp_rows.append({
+                    "Model": model_labels[m_key],
+                    "F1-Score SMK (%)": f"{smk_metrics_per_model.get(m_key, {}).get('f1_makro', 0.0):.2f}%",
+                    "F1-Score LFW (%)": f"{lfw_models[m_key]['f1_makro']:.2f}%" if m_key in lfw_models else "-",
+                    "Skor Komposit w=0,7 (Utama)": f"{komposit_res.get('w=0.7', {}).get('skor', {}).get(m_key, 0.0) * 100:.2f}%",
+                    "Skor Komposit w=0,5 (Seimbang)": f"{komposit_res.get('w=0.5', {}).get('skor', {}).get(m_key, 0.0) * 100:.2f}%",
+                    "Skor Komposit w=0,9 (Akurasi)": f"{komposit_res.get('w=0.9', {}).get('skor', {}).get(m_key, 0.0) * 100:.2f}%",
+                    "Status": "Paling Optimal" if m_key == best_optimal_key else "Pembanding",
+                })
+            st.dataframe(pd.DataFrame(komp_rows), use_container_width=True, hide_index=True)
+
+        # ------------------------------------------------------------
+        # BAGIAN 4: RIWAYAT PEMINDAIAN LANGSUNG & DETAIL BATCH CSV
+        # ------------------------------------------------------------
+        st.markdown("#### 4. Riwayat Pemindaian & Konsensus Siswa")
+        if total_scan > 0:
+            df_dikenali_live = df_komp[df_komp["Siswa Teridentifikasi"] != "Tidak Dikenali"]
+            df_ditolak_live = df_komp[df_komp["Siswa Teridentifikasi"] == "Tidak Dikenali"]
+            ins_ok = int((df_komp["InsightFace Status"] == "Dikenali").sum())
+            ins_no = total_scan - ins_ok
+            arc_ok = int((df_komp["ArcFace Status"] == "Dikenali").sum())
+            arc_no = total_scan - arc_ok
+            fn_ok = int((df_komp["FaceNet-512 Status"] == "Dikenali").sum())
+            fn_no = total_scan - fn_ok
+
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric(
+                "Total Pemindaian (Konsensus)",
+                f"{total_scan} Scan",
+                f"{len(df_dikenali_live)} dikenali | {len(df_ditolak_live)} ditolak sistem",
+            )
+            m2.metric(
+                "InsightFace",
+                f"{ins_ok}/{total_scan} Dikenali ({(ins_ok / total_scan) * 100:.1f}%)",
+                f"{ins_no} ditolak | {ins_ms:.0f} ms/scan",
+            )
+            m3.metric(
+                "ArcFace",
+                f"{arc_ok}/{total_scan} Dikenali ({(arc_ok / total_scan) * 100:.1f}%)",
+                f"{arc_no} ditolak | {arc_ms:.0f} ms/scan",
+            )
+            m4.metric(
+                "FaceNet-512",
+                f"{fn_ok}/{total_scan} Dikenali ({(fn_ok / total_scan) * 100:.1f}%)",
+                f"{fn_no} ditolak | {fn_ms:.0f} ms/scan",
+            )
+
+            df_komp_tampil = df_komp.copy()
+            df_komp_tampil.insert(
+                5,
+                "Hasil Konsensus",
+                df_komp_tampil["Siswa Teridentifikasi"].apply(
+                    lambda nama: "Ditolak" if nama == "Tidak Dikenali" else "Dikenali"
+                ),
+            )
+            st.caption(
+                "Catatan: Kolom **Hasil Konsensus** adalah keputusan akhir sistem (lolos jika Primary Anchor lolos "
+                "atau minimal 2/3 model sepakat). Karena itu jumlah `Ditolak` per model (misal InsightFace/ArcFace) "
+                "dapat berbeda dari jumlah `Ditolak` sistem apabila 2 model lainnya tetap sepakat meloloskan siswa."
+            )
+            st.dataframe(df_komp_tampil, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Unduh Riwayat Pemindaian & Konsensus (.CSV)",
+                df_komp_tampil.to_csv(index=False).encode("utf-8"),
+                file_name=f"Riwayat_Pemindaian_Konsensus_{time.strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                type="secondary",
+            )
+        else:
+            st.info("Belum ada riwayat pemindaian langsung.")
+
+        if batch_csv_rows:
+            with st.expander(f"Lihat Rincian Batch Pengujian Siswa SMK CSV ({len(batch_csv_rows)} siswa — {batch_csv_tgl} {batch_csv_wkt})", expanded=False):
+                df_batch_detail = pd.DataFrame([
+                    {
+                        "NISN Acuan": r["nisn_target"],
+                        "Nama Siswa": r["nama_target"],
+                        "Oklusi": r["status_oklusi"],
+                        "Hasil Konsensus": r["hasil"],
+                        "Konsensus": r["status_konsensus"],
+                        "InsightFace": f"{r['detail_model'].get('InsightFace', {}).get('status', '-')} ({r['detail_model'].get('InsightFace', {}).get('jarak', 0.0):.4f})",
+                        "ArcFace": f"{r['detail_model'].get('ArcFace', {}).get('status', '-')} ({r['detail_model'].get('ArcFace', {}).get('jarak', 0.0):.4f})",
+                        "FaceNet-512": f"{r['detail_model'].get('Facenet512', {}).get('status', '-')} ({r['detail_model'].get('Facenet512', {}).get('jarak', 0.0):.4f})",
+                    }
+                    for r in batch_csv_rows
+                ])
+                st.dataframe(df_batch_detail, use_container_width=True, hide_index=True)
+
+        # ------------------------------------------------------------
+        # BAGIAN 5: RINGKASAN ANALISIS & TABEL KARAKTERISTIK ARSITEKTUR
+        # ------------------------------------------------------------
+        st.markdown("---")
+        st.markdown("#### 5. Ringkasan Analisis Performa Ketiga Model")
+        st.markdown("""
+**1. Analisis Ketahanan Variasi Visual & Oklusi**
+- **Kondisi Normal & Pencahayaan Adaptif (CLAHE + Gamma):** Prapemrosesan LAB-CLAHE (`clipLimit=2.2`, grid `8×8`) dan koreksi gamma adaptif (`0.72`) membantu ketiga model (**InsightFace**, **ArcFace**, **FaceNet-512**) menjaga konsistensi ekstraksi embedding 512-D pada kondisi normal, redup, maupun backlight.
+- **Variasi Hijab, Kacamata & Pose:** Deteksi wajah bertingkat (**SCRFD → MTCNN → Haar Cascade**) diikuti *affine eye alignment* memfokuskan ekstraksi pada geometri inti mata–hidung, sehingga jarak kosinus InsightFace dan ArcFace tetap stabil.
+- **Variasi Masker & Oklusi Tangan (Deteksi Anatomis YCrCb):** Modul `deteksi_oklusi_anatomis` mendeteksi **Masker** (rasio kulit wajah bawah `< 0,25`) dan **Oklusi Tangan** ($\\Delta Cr < 4{,}0$) secara otomatis, lalu mengaktifkan ambang adaptif ($\\tau_{\\text{oklusi}} = 0{,}55$).
+- **Uji Impostor (Bukan Siswa / Open-Set):** Mekanisme *Single Identity Consensus Lock* (lolos jika `Primary Anchor` lolos ambang **atau** minimal `2/3` model sepakat) menolak wajah tak terdaftar dengan jarak kosinus tinggi untuk mencegah kecurangan presensi.
+
+**2. Penetapan Model & Alasan Ilmiah**
+- **Model Utama & Paling Optimal — InsightFace (`buffalo_l` ONNX):** Berjalan pada **ONNX Runtime (CPU)** dengan detektor SCRFD dan backbone ResNet-50 (`w600k`) berbasis *Additive Angular Margin*. Memberikan kombinasi terbaik antara akurasi/F1-Score, ketahanan oklusi & penolakan impostor, serta kecepatan inferensi lokal.
+- **Model Akurasi & Anchor Cadangan — ArcFace (DeepFace):** Berbasis *Additive Angular Margin Loss* ($m = 0{,}5$) pada ruang hipersfer 512-D ternormalisasi L2. Menjadi *fallback anchor* otomatis pada mesin konsensus dan kuat dalam menolak wajah tak dikenal.
+- **Model Alternatif Ringan — FaceNet-512 (DeepFace):** Menggunakan arsitektur **Inception-ResNet-v1** berbasis *Triplet Loss* dengan embedding 512-D dan metrik **Cosine Distance** seragam ($\\tau^* = 0{,}45$). Cepat pada skenario ringan, tetapi lebih sensitif terhadap kalibrasi ambang batas (*false accept* pada wajah asing jika ambang terlalu longgar).
+        """)
+
+        st.markdown("#### Tabel Perbandingan Karakteristik Arsitektur AI")
+
+        def _fmt_smk_row(model_key):
+            if model_key in smk_metrics_per_model:
+                info = smk_metrics_per_model[model_key]
+                return f"Akurasi {info['akurasi']:.2f}% | Presisi {info['presisi_makro']:.2f}% | Recall {info['recall_makro']:.2f}% | F1 {info['f1_makro']:.2f}%"
+            return "Belum dijalankan"
+
+        def _fmt_lfw(model_key):
+            if model_key in lfw_models:
+                info = lfw_models[model_key]
+                return f"Akurasi {info.get('akurasi', 0):.2f}% | F1 Makro {info.get('f1_makro', 0):.2f}% | Tolak Asing {info.get('penolakan_tak_terlatih_persen', 0):.1f}% (EER {info.get('eer', 0):.3f})"
+            return "Belum dijalankan"
+
+        tabel_karakteristik = [
+            {
+                "Dimensi Perbandingan": "Arsitektur Backbone",
+                "InsightFace (buffalo_l ONNX)": "ResNet-50 (w600k_r50) + SCRFD",
+                "ArcFace (DeepFace)": "ResNet-50",
+                "FaceNet-512 (DeepFace)": "Inception-ResNet-v1",
+            },
+            {
+                "Dimensi Perbandingan": "Framework / Runtime",
+                "InsightFace (buffalo_l ONNX)": "ONNX Runtime (CPUExecutionProvider)",
+                "ArcFace (DeepFace)": "DeepFace (TensorFlow / Keras)",
+                "FaceNet-512 (DeepFace)": "DeepFace (TensorFlow / Keras)",
+            },
+            {
+                "Dimensi Perbandingan": "Fungsi Kerugian (Loss Function)",
+                "InsightFace (buffalo_l ONNX)": "Additive Angular Margin (ArcFace)",
+                "ArcFace (DeepFace)": "Additive Angular Margin (m = 0,5)",
+                "FaceNet-512 (DeepFace)": "Triplet Loss",
+            },
+            {
+                "Dimensi Perbandingan": "Dimensi Vektor & Metrik Jarak",
+                "InsightFace (buffalo_l ONNX)": "512-D L2 | Cosine Distance (0,00–2,00)",
+                "ArcFace (DeepFace)": "512-D L2 | Cosine Distance (0,00–2,00)",
+                "FaceNet-512 (DeepFace)": "512-D L2 | Cosine Distance (0,00–2,00)",
+            },
+            {
+                "Dimensi Perbandingan": "Ambang Normal (τ*) / Oklusi (τ_oklusi)",
+                "InsightFace (buffalo_l ONNX)": f"{st.session_state['thresh_insight']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
+                "ArcFace (DeepFace)": f"{st.session_state['thresh_arcface']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
+                "FaceNet-512 (DeepFace)": f"{st.session_state['thresh_facenet']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
+            },
+            {
+                "Dimensi Perbandingan": "Evaluasi Data Siswa SMK",
+                "InsightFace (buffalo_l ONNX)": _fmt_smk_row("InsightFace"),
+                "ArcFace (DeepFace)": _fmt_smk_row("ArcFace"),
+                "FaceNet-512 (DeepFace)": _fmt_smk_row("Facenet512"),
+            },
+            {
+                "Dimensi Perbandingan": "Skor Ketahanan (Robustness)",
+                "InsightFace (buffalo_l ONNX)": f"{ketahanan_score_map.get('InsightFace', 0.0):.2f}%" if ketahanan_score_map else "-",
+                "ArcFace (DeepFace)": f"{ketahanan_score_map.get('ArcFace', 0.0):.2f}%" if ketahanan_score_map else "-",
+                "FaceNet-512 (DeepFace)": f"{ketahanan_score_map.get('Facenet512', 0.0):.2f}%" if ketahanan_score_map else "-",
+            },
+            {
+                "Dimensi Perbandingan": "Hasil Evaluasi LFW (SVM 200 Subjek)",
+                "InsightFace (buffalo_l ONNX)": _fmt_lfw("InsightFace"),
+                "ArcFace (DeepFace)": _fmt_lfw("ArcFace"),
+                "FaceNet-512 (DeepFace)": _fmt_lfw("Facenet512"),
+            },
+        ]
+        st.dataframe(pd.DataFrame(tabel_karakteristik), use_container_width=True, hide_index=True)
+
+        # ------------------------------------------------------------
+        # BAGIAN 6: AUDIT KELENGKAPAN & VALIDITAS DATA PENGUJIAN
+        # ------------------------------------------------------------
+        with st.expander("Audit Kelengkapan & Validitas Data Pengujian", expanded=False):
+            semua_siswa_audit = db.ambil_semua_siswa()
+            siswa_vektor_kurang = [
+                f"{s['nama_siswa']} (NISN {s['nisn']} — kurang: {', '.join([k for k in model_keys if k not in s['vektor_dict']])})"
+                for s in semua_siswa_audit
+                if any(k not in s["vektor_dict"] for k in model_keys)
+            ]
+            jml_kacamata = sum(1 for s in semua_siswa_audit if s.get("berkacamata") == 1)
+            st.markdown(f"""
+- **Siswa terdaftar di `siswa_referensi`:** `{len(semua_siswa_audit)}` siswa (`{jml_kacamata}` ditandai berkacamata).
+- **Evaluasi Jalur 1 (LFW 200 Subjek):** `{'Tersedia' if data_lfw_live else 'Belum dijalankan'}` (`data/hasil_evaluasi_lfw.json`).
+- **Evaluasi Jalur 2 (Dataset SMK 6 Kondisi):** `{'Tersedia' if hasil_smk_live else 'Belum tersedia — folder data/smk_dataset belum dibuat'}` (`data/hasil_evaluasi.json`).
+- **Batch Pengujian Siswa SMK CSV Terbaru:** `{len(batch_csv_rows)} siswa` (`{batch_csv_tgl or '-'} {batch_csv_wkt or ''}`).
+            """)
+            if siswa_vektor_kurang:
+                st.warning(
+                    "Ditemukan siswa referensi dengan embedding model tidak lengkap (akan menghasilkan jarak `1.0000` / ditolak pada model terkait): "
+                    + "; ".join(siswa_vektor_kurang)
+                )
+            else:
+                st.success("Seluruh siswa di `siswa_referensi` memiliki embedding lengkap untuk ketiga model (InsightFace, ArcFace, FaceNet-512).")
 # ============================================================
-# 5. MODUL PENGUJIAN KONDISI & DATASET BASELINE LFW
+# 5. MODUL SIMULASI & DEMO UJI SATUAN (1 FOTO LFW & OKLUSI SISWA)
 # ============================================================
-elif menu == "Pengujian Kondisi & LFW":
+elif menu == "Simulasi & Demo Uji Satuan":
     st.markdown("""
         <div class="page-header-box">
-            <div class="page-category">Pengujian Diagnostik</div>
-            <h1 class="page-title">Pengujian Satuan: Dataset Baseline LFW & Oklusi</h1>
-            <div class="page-desc">Menguji citra dari dataset LFW (100 terlatih vs 50 tak terlatih) atau inspeksi deteksi oklusi pada foto uji siswa.</div>
+            <div class="page-category">Simulasi & Demo Sidang</div>
+            <h1 class="page-title">Simulasi Uji Satuan: 1 Foto LFW & Inspeksi Oklusi</h1>
+            <div class="page-desc">Menguji satu citra secara langsung tanpa mengubah log kehadiran — baik dari dataset LFW (100 terlatih vs 50 asing) maupun foto unggahan kondisi sekolah.</div>
         </div>
     """, unsafe_allow_html=True)
 
-    tab_lfw_uji, tab_okl = st.tabs(["Uji Satuan Dataset Baseline LFW", "Inspeksi Kondisi & Oklusi Siswa"])
+    base_dir_m5 = os.path.dirname(os.path.abspath(__file__))
+    lfw_root_m5 = os.path.join(base_dir_m5, "data", "lfw_200")
+    models_lfw_m5 = os.path.join(base_dir_m5, "data", "models_lfw")
+    eval_lfw_m5 = os.path.join(base_dir_m5, "data", "hasil_evaluasi_lfw.json")
+
+    tab_lfw_uji, tab_okl = st.tabs(["Demo 1 Foto Dataset Baseline LFW", "Simulasi Kondisi & Oklusi Siswa (Unggah Foto)"])
     with tab_lfw_uji:
-        sampel_lfw = daftar_sampel_uji_lfw("data/lfw_200")
+        sampel_lfw = daftar_sampel_uji_lfw(lfw_root_m5)
         if not sampel_lfw:
             st.info("Siapkan dataset LFW dulu di Modul 4 (`1. Unduh & Siapkan LFW`).")
         else:
@@ -726,10 +1405,19 @@ elif menu == "Pengujian Kondisi & LFW":
                 st.image(item["path"], caption=f"Label Asli: {item['label_asli']}", width=220)
             with c_out:
                 if st.button("Uji dengan SVM Terlatih", type="primary"):
-                    if not os.path.exists("data/models_lfw/svm_lfw_InsightFace.pkl"):
-                        st.warning("Latih SVM dulu di Modul 4 (`2. Latih SVM & Uji LFW`).")
+                    semua_pkl_ada = all(
+                        os.path.exists(os.path.join(models_lfw_m5, f"svm_lfw_{m}.pkl"))
+                        for m in ["InsightFace", "ArcFace", "Facenet512"]
+                    )
+                    if not semua_pkl_ada:
+                        st.warning("Latih ketiga model SVM dulu di Modul 4 (`2. Latih SVM & Uji LFW`).")
                     else:
-                        out = uji_satu_citra_lfw(item["path"], app_insight)
+                        out = uji_satu_citra_lfw(
+                            item["path"],
+                            app_insight,
+                            model_dir=models_lfw_m5,
+                            eval_json_path=eval_lfw_m5,
+                        )
                         if "hasil" in out:
                             st.write(f"**Detektor:** {out['detektor']} ({out['t_deteksi_ms']} ms)")
                             st.dataframe(pd.DataFrame.from_dict(out["hasil"], orient="index").reset_index().rename(columns={"index": "Model"}), use_container_width=True, hide_index=True)

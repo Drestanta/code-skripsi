@@ -3,7 +3,9 @@ import json
 import os
 import random
 import shutil
+import tempfile
 import time
+import cv2
 import joblib
 import numpy as np
 from scipy.stats import chi2
@@ -225,7 +227,7 @@ def _ekstrak_satu_citra(path_foto, app_insight, ulang_waktu=3):
         emb_terakhir = None
         for _ in range(ulang_waktu + 1):  # iterasi ke-0 = warm-up run
             if model_name == "InsightFace":
-                emb, dur = ekstrak_insightface(app_insight, crop_bgr, img_bgr)
+                emb, dur = ekstrak_insightface(app_insight, img_bgr)
             else:
                 emb, dur = ekstrak_deepface_model(crop_bgr, model_name)
             emb_terakhir = emb
@@ -522,6 +524,267 @@ def jalankan_evaluasi_smk(
 
     hasil_smk = {
         "rekomendasi_optimal": rekomendasi["w=0.7"]["terbaik"],
+        "metode_evaluasi": "Dataset Folder SMK Multi-Kondisi (data/smk_dataset)",
+        "jumlah_sampel_uji": len(uji_set),
+        "skor_komposit": rekomendasi,
+        "agregat": agregat_list,
+        "per_kondisi": per_kondisi_list,
+        "mcnemar": mcnemar_list,
+    }
+    os.makedirs(os.path.dirname(output_json_path), exist_ok=True)
+    with open(output_json_path, "w", encoding="utf-8") as fs:
+        json.dump(hasil_smk, fs, indent=2)
+    return hasil_smk
+
+
+def _buat_variasi_kondisi_uji(img_bgr, bbox):
+    """
+    Menghasilkan 6 skenario pengujian terkontrol (stress-testing) dari 1 foto normal nyata:
+    normal (asli), redup, backlight, masker (sintetis), oklusi_tangan (sintetis), sudut_miring (15°).
+    """
+    h_img, w_img = img_bgr.shape[:2]
+    x, y, w, h = bbox
+    variasi = {"normal": img_bgr.copy()}
+
+    # 1. Redup (Low-light): gamma 2.3 + penurunan kecerahan 50%
+    lut_redup = np.array([((i / 255.0) ** 2.3) * 255 * 0.55 for i in range(256)], dtype=np.uint8)
+    variasi["redup"] = cv2.LUT(img_bgr, lut_redup)
+
+    # 2. Backlight: latar belakang sangat terang + area wajah lebih gelap
+    bl = np.clip(img_bgr.astype(np.float32) * 1.45 + 55.0, 0, 255)
+    y1, y2 = max(0, y), min(h_img, y + h)
+    x1, x2 = max(0, x), min(w_img, x + w)
+    if y2 > y1 and x2 > x1:
+        bl[y1:y2, x1:x2] = np.clip(img_bgr[y1:y2, x1:x2].astype(np.float32) * 0.55, 0, 255)
+    variasi["backlight"] = bl.astype(np.uint8)
+
+    # 3. Masker sintetis (biru medis) pada area hidung–dagu (0.50h–0.96h)
+    img_masker = img_bgr.copy()
+    if w > 20 and h > 20:
+        pts = np.array(
+            [
+                [int(x + 0.08 * w), int(y + 0.52 * h)],
+                [int(x + 0.50 * w), int(y + 0.46 * h)],
+                [int(x + 0.92 * w), int(y + 0.52 * h)],
+                [int(x + 0.88 * w), int(y + 0.93 * h)],
+                [int(x + 0.50 * w), int(y + 0.98 * h)],
+                [int(x + 0.12 * w), int(y + 0.93 * h)],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(img_masker, [pts], color=(220, 178, 108))
+        cv2.polylines(img_masker, [pts], isClosed=True, color=(190, 145, 80), thickness=2)
+    variasi["masker"] = img_masker
+
+    # 4. Oklusi tangan sintetis (menutupi area bibir–mulut dgn rona kulit dahi -> Delta Cr rendah)
+    img_tangan = img_bgr.copy()
+    if w > 20 and h > 20:
+        dahi_y1, dahi_y2 = max(0, int(y + 0.08 * h)), min(h_img, int(y + 0.30 * h))
+        dahi_x1, dahi_x2 = max(0, int(x + 0.25 * w)), min(w_img, int(x + 0.75 * w))
+        if dahi_y2 > dahi_y1 and dahi_x2 > dahi_x1:
+            warna_kulit = tuple(int(c) for c in np.median(img_bgr[dahi_y1:dahi_y2, dahi_x1:dahi_x2].reshape(-1, 3), axis=0))
+        else:
+            warna_kulit = (145, 165, 200)
+        cx = int(x + 0.50 * w)
+        cy = int(y + 0.75 * h)
+        ax = max(10, int(0.32 * w))
+        ay = max(8, int(0.16 * h))
+        cv2.ellipse(img_tangan, (cx, cy), (ax, ay), 0, 0, 360, warna_kulit, -1)
+    variasi["oklusi_tangan"] = img_tangan
+
+    # 5. Sudut miring (rotasi +15 derajat)
+    rot_mat = cv2.getRotationMatrix2D((w_img / 2.0, h_img / 2.0), 15.0, 1.0)
+    variasi["sudut_miring"] = cv2.warpAffine(
+        img_bgr, rot_mat, (w_img, h_img), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+    )
+    return variasi
+
+
+def jalankan_evaluasi_smk_csv_simulasi(
+    daftar_siswa_csv,
+    app_insight=None,
+    output_json_path="data/hasil_evaluasi.json",
+    progress_callback=None,
+):
+    """
+    Jalur 2 Alternatif (Stress-Test Terkontrol pada Foto Nyata Siswa SMK CSV):
+    Menggunakan embedding referensi asli di SQLite (siswa_referensi) dan 31 foto uji nyata CSV,
+    lalu menguji 6 kondisi (normal asli + 5 simulasi terkontrol: redup, backlight, masker,
+    oklusi_tangan, sudut_miring) secara end-to-end (EER, metrik %, McNemar, Skor Komposit S).
+    """
+    siswa_valid = [
+        s for s in daftar_siswa_csv
+        if s.get("terdaftar")
+        and all(s.get("vektor_dict", {}).get(m) is not None for m in MODELS)
+        and os.path.isfile(s.get("foto_file", ""))
+    ]
+    if len(siswa_valid) < 2:
+        return {"status": "Minimal diperlukan 2 siswa CSV terdaftar dengan embedding lengkap ketiga model."}
+
+    ref_db = {s["nisn"]: s["vektor_dict"] for s in siswa_valid}
+    kondisi_list = ["normal", "redup", "backlight", "masker", "oklusi_tangan", "sudut_miring"]
+    uji_items = []
+
+    total_steps = len(siswa_valid) * len(kondisi_list)
+    step_now = 0
+
+    for s in siswa_valid:
+        nisn = s["nisn"]
+        img_raw, _ = perbaiki_orientasi_dan_resize(s["foto_file"], is_mirror=False)
+        _, bbox_raw, _, _, valid_raw = deteksi_dan_selaraskan_wajah(perbaiki_iluminasi_adaptif(img_raw), app_insight)
+        if not valid_raw:
+            h0, w0 = img_raw.shape[:2]
+            bbox_raw = (int(w0 * 0.2), int(h0 * 0.15), int(w0 * 0.6), int(h0 * 0.7))
+
+        variasi_dict = _buat_variasi_kondisi_uji(img_raw, bbox_raw)
+        for kond in kondisi_list:
+            step_now += 1
+            if progress_callback:
+                progress_callback(step_now / total_steps, f"Menguji {s['nama_siswa']} — kondisi: {kond} ({step_now}/{total_steps})")
+
+            img_norm = perbaiki_iluminasi_adaptif(variasi_dict[kond])
+            crop_bgr, _, backend, t_det, valid_det = deteksi_dan_selaraskan_wajah(img_norm, app_insight)
+            if not valid_det or crop_bgr is None or crop_bgr.size == 0:
+                uji_items.append({
+                    "kode": nisn,
+                    "kondisi": kond,
+                    "terdeteksi": False,
+                    "is_oklusi": kond in ("masker", "oklusi_tangan"),
+                    "status_oklusi": "Gagal Deteksi",
+                    "vektor": {m: None for m in MODELS},
+                    "t_deteksi_ms": t_det,
+                    "t_ekstraksi_ms": {m: 0.0 for m in MODELS},
+                })
+                continue
+
+            is_oklusi, status_oklusi, _ = deteksi_oklusi_anatomis(crop_bgr)
+            temp_crop_path = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f_tmp:
+                    temp_crop_path = f_tmp.name
+                cv2.imwrite(temp_crop_path, crop_bgr)
+                emb_arc, t_arc = ekstrak_deepface_model(temp_crop_path, "ArcFace")
+                emb_fn, t_fn = ekstrak_deepface_model(temp_crop_path, "Facenet512")
+            finally:
+                if temp_crop_path and os.path.exists(temp_crop_path):
+                    try:
+                        os.remove(temp_crop_path)
+                    except OSError:
+                        pass
+
+            emb_ins, t_ins = ekstrak_insightface(app_insight, img_norm)
+            uji_items.append({
+                "kode": nisn,
+                "kondisi": kond,
+                "terdeteksi": True,
+                "is_oklusi": is_oklusi,
+                "status_oklusi": status_oklusi,
+                "vektor": {"InsightFace": emb_ins, "ArcFace": emb_arc, "Facenet512": emb_fn},
+                "t_deteksi_ms": t_det,
+                "t_ekstraksi_ms": {"InsightFace": t_ins, "ArcFace": t_arc, "Facenet512": t_fn},
+            })
+
+    # Kalibrasi EER per model menggunakan subset normal (genuine vs seluruh pasangan silang impostor)
+    normal_items = [x for x in uji_items if x["kondisi"] == "normal" and x["terdeteksi"]]
+    tau_eer_map, eer_map = {}, {}
+    for m in MODELS:
+        gen_scores, imp_scores = [], []
+        for item in normal_items:
+            v_uji = item["vektor"].get(m)
+            if v_uji is None:
+                continue
+            for kode_ref, v_ref_dict in ref_db.items():
+                jarak = hitung_jarak_cosine(v_uji, v_ref_dict[m])
+                if kode_ref == item["kode"]:
+                    gen_scores.append(jarak)
+                else:
+                    imp_scores.append(jarak)
+        tau_star, eer_val = kalibrasi_eer(gen_scores, imp_scores)
+        tau_eer_map[m] = tau_star
+        eer_map[m] = eer_val
+
+    def _prediksi(item, m, pakai_adaptif=False):
+        v_uji = item["vektor"].get(m)
+        if not item["terdeteksi"] or v_uji is None:
+            return "Tidak Dikenali", 1.0, 0.0
+        t_m0 = time.perf_counter()
+        best_kode, best_dist = None, float("inf")
+        for kode_ref, v_ref_dict in ref_db.items():
+            d_val = hitung_jarak_cosine(v_uji, v_ref_dict[m])
+            if d_val < best_dist:
+                best_dist = d_val
+                best_kode = kode_ref
+        t_match = (time.perf_counter() - t_m0) * 1000.0
+        tau_pakai = 0.55 if (pakai_adaptif and item["is_oklusi"]) else tau_eer_map[m]
+        pred = best_kode if best_dist <= tau_pakai else "Tidak Dikenali"
+        return pred, best_dist, t_match
+
+    # Evaluasi Agregat seluruh 6 kondisi (31 x 6 = 186 citra)
+    agregat_list = []
+    pred_benar_per_model = {}
+    f1_makro_map, waktu_total_map = {}, {}
+    for m in MODELS:
+        y_true, y_pred, waktu_ms = [], [], []
+        for item in uji_items:
+            pred, _, t_match = _prediksi(item, m, pakai_adaptif=True)
+            y_true.append(item["kode"])
+            y_pred.append(pred)
+            if item["terdeteksi"] and item["t_ekstraksi_ms"][m] > 0:
+                waktu_ms.append(item["t_deteksi_ms"] + item["t_ekstraksi_ms"][m] + t_match)
+
+        pred_benar_per_model[m] = [yt == yp for yt, yp in zip(y_true, y_pred)]
+        met = hitung_metrik_multikelas(y_true, y_pred)
+        rerata_t = round(float(np.mean(waktu_ms)), 2) if waktu_ms else 0.0
+        f1_makro_map[m] = met["f1_makro"]
+        waktu_total_map[m] = rerata_t
+        agregat_list.append({
+            "Model": m,
+            "Tau EER": tau_eer_map[m],
+            "EER": eer_map[m],
+            "Akurasi (%)": met["akurasi"],
+            "Presisi Makro (%)": met["presisi_makro"],
+            "Recall Makro (%)": met["recall_makro"],
+            "F1-Score Makro (%)": met["f1_makro"],
+            "F1-Score Mikro (%)": met["f1_mikro"],
+            "Waktu CPU (ms)": rerata_t,
+        })
+
+    # Evaluasi per kondisi (termasuk perbandingan Tau EER vs Adaptif 0.55 untuk masker & oklusi tangan)
+    per_kondisi_list = []
+    for kond in kondisi_list:
+        sub = [x for x in uji_items if x["kondisi"] == kond]
+        if not sub:
+            continue
+        mode_opsi = [(False, "Tau EER"), (True, "Adaptif 0.55")] if kond in ("masker", "oklusi_tangan") else [(False, "Tau EER")]
+        for use_adapt, label_tau in mode_opsi:
+            for m in MODELS:
+                yt_k = [x["kode"] for x in sub]
+                yp_k = [_prediksi(x, m, pakai_adaptif=use_adapt)[0] for x in sub]
+                met_k = hitung_metrik_multikelas(yt_k, yp_k)
+                per_kondisi_list.append({
+                    "Kondisi": f"{kond} ({label_tau})",
+                    "Model": m,
+                    "Jumlah": len(sub),
+                    "Akurasi (%)": met_k["akurasi"],
+                    "F1-Score Makro (%)": met_k["f1_makro"],
+                })
+
+    pasangan = [("InsightFace", "ArcFace"), ("InsightFace", "Facenet512"), ("ArcFace", "Facenet512")]
+    mcnemar_list = []
+    for a, b in pasangan:
+        res_mc = uji_mcnemar_berpasangan(pred_benar_per_model[a], pred_benar_per_model[b], jumlah_pasangan=3)
+        mcnemar_list.append({"Pasangan": f"{a} vs {b}", **res_mc})
+
+    rekomendasi = hitung_rekomendasi_komposit(f1_makro_map, waktu_total_map, w_list=(0.7, 0.5, 0.9))
+
+    hasil_smk = {
+        "rekomendasi_optimal": rekomendasi["w=0.7"]["terbaik"],
+        "metode_evaluasi": (
+            f"{len(siswa_valid)} Foto Uji Asli Siswa SMK (Normal) + Simulasi Perturbasi 5 Kondisi Terkontrol "
+            f"(Redup, Backlight, Masker Sintetis, Oklusi Tangan Sintetis, Sudut Miring 15°)"
+        ),
+        "jumlah_siswa": len(siswa_valid),
+        "jumlah_sampel_uji": len(uji_items),
         "skor_komposit": rekomendasi,
         "agregat": agregat_list,
         "per_kondisi": per_kondisi_list,
