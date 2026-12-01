@@ -1,3 +1,14 @@
+"""
+Modul Manajemen Basis Data SQLite & CSV Uji (database/db_manager.py)
+--------------------------------------------------------------------
+Mengelola seluruh operasi baca/tulis pada basis data lokal `presensi_smk.db`
+serta pembacaan indeks metadata foto siswa uji (`data/siswa_pgri_uji.csv`):
+- Tabel `siswa_referensi`: data master siswa & vektor embedding JSON 3 model.
+- Tabel `log_kehadiran`: rekap presensi harian dengan anti-duplikasi (1x/hari).
+- Tabel `log_komparasi_scan`: riwayat skor, status, dan durasi 3 model per scan.
+- Tabel `log_pengujian_presensi`: riwayat batch pengujian foto CSV siswa SMK.
+"""
+
 import csv
 import json
 import os
@@ -6,17 +17,21 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+# Lokasi direktori root proyek, file SQLite lokal, dan file CSV pengujian siswa
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DB_NAME = os.path.join(BASE_DIR, "presensi_smk.db")
 CSV_UJI_NAME = os.path.join(BASE_DIR, "data", "siswa_pgri_uji.csv")
 
 
+# Membuka koneksi ke basis data SQLite lokal dengan constraint foreign key aktif
 def get_connection():
+    """Membuka koneksi ke basis data SQLite dengan dukungan foreign key aktif."""
     conn = sqlite3.connect(DB_NAME)
     conn.execute("PRAGMA foreign_keys = ON;")
     return conn
 
 
+# Membuat tabel utama SQLite bila belum ada dan melakukan migrasi aman kolom tambahan
 def init_db():
     """Inisialisasi tabel sesuai Tabel 3.5 BAB III + migrasi aman kolom baru."""
     conn = get_connection()
@@ -114,7 +129,12 @@ def init_db():
     conn.close()
 
 
+# Menyimpan data siswa baru beserta 3 vektor embedding JSON dan foto referensi ke `siswa_referensi`
 def simpan_siswa_multi_model(nisn, nama_siswa, kelas, vektor_dict, berkacamata=0, foto_bytes=None):
+    """
+    Mendaftarkan siswa baru beserta 3 vektor embedding 512-D (disimpan sebagai JSON)
+    dan byte foto referensi ke tabel `siswa_referensi`. Menolak otomatis jika NISN duplikat.
+    """
     conn = get_connection()
     cursor = conn.cursor()
 
@@ -146,7 +166,12 @@ def simpan_siswa_multi_model(nisn, nama_siswa, kelas, vektor_dict, berkacamata=0
     return sukses, pesan
 
 
+# Mengambil seluruh siswa terdaftar beserta vektor embedding 3 model dalam bentuk array NumPy
 def ambil_semua_siswa():
+    """
+    Mengambil seluruh daftar siswa terdaftar dari `siswa_referensi` dan mengonversi
+    embedding JSON kembali ke dictionary array NumPy (float64) untuk pencocokan kosinus.
+    """
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute(
@@ -173,7 +198,13 @@ def ambil_semua_siswa():
     return daftar_siswa
 
 
+# Membaca, memvalidasi, dan mencocokkan daftar siswa pada CSV uji dengan embedding di SQLite
 def ambil_siswa_dataset_uji():
+    """
+    Membaca dan memvalidasi indeks siswa uji dari `data/siswa_pgri_uji.csv`
+    (kelengkapan kolom, keunikan NISN, keamanan path foto), lalu mengaitkan tiap baris
+    dengan vektor embedding siswa terdaftar di SQLite (`terdaftar=True/False`).
+    """
     required_columns = {"nisn", "nama_siswa", "kelas", "jenis_kelamin", "foto_file"}
     with open(CSV_UJI_NAME, "r", encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
@@ -232,7 +263,12 @@ def ambil_siswa_dataset_uji():
     return daftar_siswa
 
 
+# Mencatat kehadiran siswa harian ke `log_kehadiran` dengan proteksi anti-duplikasi 1x per tanggal
 def catat_presensi(id_siswa, nama_siswa, model="InsightFace", skor_jarak=0.0, status_oklusi="Normal", status_konsensus="3/3"):
+    """
+    Mencatat kehadiran siswa berstatus 'Hadir' ke `log_kehadiran`.
+    Menerapkan aturan anti-duplikasi harian: 1 siswa hanya dapat dicatat 1x per tanggal.
+    """
     conn = get_connection()
     cursor = conn.cursor()
     sekarang = datetime.now()
@@ -262,7 +298,9 @@ def catat_presensi(id_siswa, nama_siswa, model="InsightFace", skor_jarak=0.0, st
     return True, f"Presensi berhasil dicatat: {nama_siswa} ({jam} WIB)"
 
 
+# Mengambil rekap catatan presensi harian (termasuk NISN & Kelas) untuk ditampilkan/diunduh
 def ambil_log_presensi_df():
+    """Mengambil rekap kehadiran harian dari `log_kehadiran` (join NISN & Kelas) sebagai DataFrame."""
     conn = get_connection()
     df = pd.read_sql_query(
         """
@@ -287,7 +325,9 @@ def ambil_log_presensi_df():
     return df
 
 
+# Menyimpan seluruh baris hasil satu batch pengujian foto CSV ke tabel `log_pengujian_presensi`
 def simpan_log_pengujian_csv(id_batch, hasil_pengujian):
+    """Menyimpan satu batch lengkap hasil pengujian foto CSV ke tabel `log_pengujian_presensi`."""
     sekarang = datetime.now()
     tanggal = sekarang.strftime("%Y-%m-%d")
     waktu = sekarang.strftime("%H:%M:%S")
@@ -327,7 +367,9 @@ def simpan_log_pengujian_csv(id_batch, hasil_pengujian):
         conn.close()
 
 
+# Mengambil seluruh riwayat pengujian foto CSV dari `log_pengujian_presensi` sebagai DataFrame
 def ambil_log_pengujian_csv_df():
+    """Mengambil seluruh riwayat hasil pengujian batch CSV dari `log_pengujian_presensi` sebagai DataFrame."""
     conn = get_connection()
     df = pd.read_sql_query(
         """
@@ -349,6 +391,7 @@ def ambil_log_pengujian_csv_df():
     return df
 
 
+# Mengambil rincian batch pengujian foto CSV paling baru lengkap dengan JSON skor tiap model
 def ambil_batch_pengujian_csv_terbaru():
     """Mengambil seluruh baris dari batch pengujian foto CSV terbaru beserta detail_model JSON."""
     conn = get_connection()
@@ -396,7 +439,9 @@ def ambil_batch_pengujian_csv_terbaru():
     return batch_id, tanggal, waktu, rows
 
 
+# Menyimpan hasil perbandingan serentak 3 model (status, jarak, durasi ms) ke `log_komparasi_scan`
 def simpan_log_komparasi(data_log):
+    """Menyimpan log perbandingan serentak 3 model (status, jarak kosinus, durasi ms) ke `log_komparasi_scan`."""
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute(
@@ -419,7 +464,9 @@ def simpan_log_komparasi(data_log):
     conn.close()
 
 
+# Mengambil riwayat komparasi 3 model dari `log_komparasi_scan` sebagai DataFrame
 def ambil_log_komparasi_df():
+    """Mengambil riwayat komparasi pemindaian 3 model dari `log_komparasi_scan` sebagai DataFrame."""
     conn = get_connection()
     df = pd.read_sql_query(
         """
@@ -436,7 +483,9 @@ def ambil_log_komparasi_df():
     return df
 
 
+# Menghapus data referensi siswa beserta log kehadirannya berdasarkan id_siswa
 def hapus_siswa(id_siswa):
+    """Menghapus data siswa dari `siswa_referensi` beserta catatan kehadirannya di `log_kehadiran`."""
     conn = get_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM log_kehadiran WHERE id_siswa = ?", (id_siswa,))

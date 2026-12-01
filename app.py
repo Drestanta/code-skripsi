@@ -1,3 +1,15 @@
+"""
+Aplikasi Utama Sistem Presensi Biometrik Wajah — SMK PGRI Sukoharjo (app.py)
+----------------------------------------------------------------------------
+Antarmuka web berbasis Streamlit yang mengorkestrasi seluruh 6 modul sistem:
+1. Presensi Siswa               : Pemindaian kamera langsung + konsensus 3 model + catat kehadiran harian.
+2. Registrasi Siswa Baru        : Pendaftaran one-shot (1 foto frontal -> 3 vektor embedding 512-D).
+3. Data Siswa & Log Kehadiran   : Rekap hadir harian, manajemen data siswa, dan uji batch foto CSV.
+4. Laporan Evaluasi Skripsi     : Evaluasi Jalur 1 (LFW SVM), Jalur 2 (Siswa SMK 6 kondisi), & komparasi BAB IV.
+5. Simulasi & Demo Uji Satuan   : Demo uji 1 foto LFW dan inspeksi kondisi/oklusi unggahan tanpa simpan log hadir.
+6. Pengaturan Sistem            : Pemilihan Primary Anchor & pengaturan ambang batas Cosine Distance (session_state).
+"""
+
 import json
 import os
 import tempfile
@@ -168,17 +180,21 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
+# Inisialisasi/migrasi tabel SQLite lokal (`presensi_smk.db`) saat aplikasi dijalankan
 db.init_db()
 
 
+# Memuat model InsightFace buffalo_l satu kali dan menyimpannya di cache agar tidak dimuat ulang
 @st.cache_resource
 def muat_model_insightface():
+    """Memuat model InsightFace buffalo_l sekali saja dan menyimpannya di cache resource Streamlit."""
     return inisialisasi_insightface()
 
 
+# Muat instance InsightFace (SCRFD + ResNet-50) untuk deteksi & ekstraksi vektor
 app_insight = muat_model_insightface()
 
-# State Default Sesuai Standar Cosine 512-D (Skripsi)
+# State default ambang batas Cosine Distance (512-D) dan menu aktif per sesi pengguna
 st.session_state.setdefault("primary_anchor", "InsightFace")
 st.session_state.setdefault("thresh_insight", 0.50)
 st.session_state.setdefault("thresh_arcface", 0.50)
@@ -187,6 +203,7 @@ st.session_state.setdefault("thresh_oklusi", 0.55)
 st.session_state.setdefault("menu", "Presensi Siswa")
 
 
+# Menjalankan pipeline lengkap pada satu foto: prapemrosesan, deteksi wajah, deteksi oklusi, dan ekstraksi 3 embedding
 def proses_ekstraksi_citra(uploaded_file, is_mirror=False):
     """
     Menjalankan alur BAB III Gambar 3.1 secara andal:
@@ -238,7 +255,16 @@ def proses_ekstraksi_citra(uploaded_file, is_mirror=False):
     return face_crop, img_pil, det_name, is_oklusi, status_oklusi, detail_oklusi, vektor, durasi
 
 
+# Menjalankan uji batch seluruh foto siswa pada CSV terhadap database serta mencatat hasil ke log evaluasi/presensi
 def jalankan_uji_dataset_csv(catat_ke_log=True):
+    """
+    Menjalankan pengujian massal (batch) terhadap seluruh foto siswa pada `data/siswa_pgri_uji.csv`
+    menggunakan embedding referensi yang tersimpan di SQLite:
+    - Mengekstrak wajah, status oklusi, dan 3 vektor 512-D per foto.
+    - Menjalankan konsensus multi-model dan mengategorikan hasil (Dikenali/Salah Identitas/Ditolak/dll.).
+    - Menyimpan hasil ke `log_pengujian_presensi`; jika `catat_ke_log=True`, juga mencatat ke
+      `log_komparasi_scan` dan (untuk yang Dikenali) ke `log_kehadiran` harian.
+    """
     dataset_siswa = db.ambil_siswa_dataset_uji()
     daftar_referensi = [siswa for siswa in dataset_siswa if siswa["terdaftar"]]
     batch_id = uuid.uuid4().hex
@@ -393,6 +419,9 @@ menu = st.session_state["menu"]
 
 # ============================================================
 # 1. MODUL PRESENSI SISWA (KAMERA LANGSUNG / DIRECT CAMERA CAPTURE)
+# Fungsi: Mengambil foto langsung via webcam, menjalankan pipeline deteksi +
+# oklusi + konsensus 3 model, mencatat kehadiran harian bebas duplikasi ke
+# `log_kehadiran`, dan menyimpan metrik pemindaian ke `log_komparasi_scan`.
 # ============================================================
 if menu == "Presensi Siswa":
     st.markdown("""
@@ -533,6 +562,8 @@ if menu == "Presensi Siswa":
 
 # ============================================================
 # 2. MODUL REGISTRASI SISWA BARU (ONE-SHOT)
+# Fungsi: Mendaftarkan identitas siswa baru (NISN unik, nama, kelas, atribut
+# kacamata) dari 1 foto frontal menjadi 3 vektor embedding 512-D di SQLite.
 # ============================================================
 elif menu == "Registrasi Siswa Baru":
     st.markdown("""
@@ -592,6 +623,9 @@ elif menu == "Registrasi Siswa Baru":
 
 # ============================================================
 # 3. MODUL DATA SISWA & LOG KEHADIRAN
+# Fungsi: Menampilkan & mengekspor rekap presensi harian (Tab 1), mengelola/
+# menghapus data siswa terdaftar (Tab 2), serta memvalidasi & menjalankan
+# pengujian batch foto siswa dari `data/siswa_pgri_uji.csv` (Tab 3).
 # ============================================================
 elif menu == "Data Siswa & Log Kehadiran":
     st.markdown("""
@@ -607,6 +641,7 @@ elif menu == "Data Siswa & Log Kehadiran":
         "Daftar Siswa Terdaftar",
         "Pengujian Foto CSV",
     ])
+    # Tab 1: Menampilkan dan mengunduh rekap kehadiran harian dari tabel `log_kehadiran`
     with tab_log:
         df_log = db.ambil_log_presensi_df()
         if len(df_log) > 0:
@@ -620,6 +655,7 @@ elif menu == "Data Siswa & Log Kehadiran":
         else:
             st.info("Belum ada catatan presensi harian.")
 
+    # Tab 2: Menampilkan daftar siswa terdaftar di SQLite beserta fitur hapus siswa
     with tab_siswa:
         daftar_siswa = db.ambil_semua_siswa()
         if daftar_siswa:
@@ -635,6 +671,7 @@ elif menu == "Data Siswa & Log Kehadiran":
         else:
             st.info("Belum ada siswa terdaftar.")
 
+    # Tab 3: Memvalidasi CSV uji dan menjalankan pencocokan massal foto siswa ke database
     with tab_uji_csv:
         st.caption(
             "Foto pada data/siswa_pgri_uji.csv akan diuji terhadap embedding siswa yang sudah tersimpan. "
@@ -714,6 +751,11 @@ elif menu == "Data Siswa & Log Kehadiran":
 
 # ============================================================
 # 4. MODUL LAPORAN EVALUASI SKRIPSI (DATA RIIL LFW & SMK)
+# Fungsi: Menyajikan seluruh hasil evaluasi BAB IV dalam 3 tab:
+# - Tab 1: Penyiapan, pelatihan SVM, & hasil evaluasi Jalur 1 (LFW 200 subjek).
+# - Tab 2: Evaluasi Jalur 2 siswa SMK (simulasi 6 kondisi / folder dataset + McNemar).
+# - Tab 3: Ringkasan komparasi BAB IV (Akurasi/Presisi/Recall/F1 %, Ketahanan %,
+#          Skor Komposit %, riwayat konsensus, tabel arsitektur, & audit data).
 # ============================================================
 elif menu == "Laporan Evaluasi Skripsi":
     st.markdown("""
@@ -734,6 +776,7 @@ elif menu == "Laporan Evaluasi Skripsi":
         "Komparasi & Riwayat Pemindaian Langsung",
     ])
 
+    # Tab 1: Menyiapkan dataset LFW (200 subjek), melatih SVM 3 model, dan menampilkan metrik LFW
     with tab_lfw:
         lfw_dir = st.text_input("Direktori Dataset LFW (200 Subjek):", value="data/lfw_200")
         c1, c2 = st.columns(2)
@@ -759,6 +802,7 @@ elif menu == "Laporan Evaluasi Skripsi":
             df_lfw = pd.DataFrame.from_dict(data_lfw["model"], orient="index").reset_index().rename(columns={"index": "Model"})
             st.dataframe(df_lfw, use_container_width=True, hide_index=True)
 
+    # Tab 2: Menjalankan evaluasi dataset siswa SMK (simulasi 6 kondisi / folder) + uji McNemar
     with tab_smk:
         st.markdown("##### Jalur 2A — Evaluasi Otomatis 31 Siswa SMK (CSV) + Simulasi 6 Kondisi Terkontrol")
         st.caption(
@@ -778,6 +822,7 @@ elif menu == "Laporan Evaluasi Skripsi":
             else:
                 prog_bar = st.progress(0.0, text="Memulai evaluasi 6 kondisi siswa SMK...")
 
+                # Callback pembaruan progress bar antarmuka selama proses evaluasi 6 kondisi berjalan
                 def _upd_prog(frac, msg):
                     prog_bar.progress(min(1.0, max(0.0, float(frac))), text=msg)
 
@@ -822,6 +867,7 @@ elif menu == "Laporan Evaluasi Skripsi":
         else:
             st.info("Belum ada hasil evaluasi SMK (`data/hasil_evaluasi.json`). Klik tombol **Jalankan Evaluasi SMK (Siswa CSV + Simulasi 6 Kondisi)** di atas untuk menghasilkan laporan lengkap.")
 
+    # Tab 3: Menampilkan ringkasan lengkap BAB IV (Akurasi/Presisi/Recall/F1 %, Ketahanan %, Komposit %, Riwayat)
     with tab_live:
         st.markdown("### Laporan Komparasi & Rekomendasi Model AI (BAB IV)")
         st.caption(
@@ -1286,12 +1332,14 @@ elif menu == "Laporan Evaluasi Skripsi":
 
         st.markdown("#### Tabel Perbandingan Karakteristik Arsitektur AI")
 
+        # Memformat ringkasan metrik evaluasi siswa SMK (Akurasi, Presisi, Recall, F1) per model untuk tabel arsitektur
         def _fmt_smk_row(model_key):
             if model_key in smk_metrics_per_model:
                 info = smk_metrics_per_model[model_key]
                 return f"Akurasi {info['akurasi']:.2f}% | Presisi {info['presisi_makro']:.2f}% | Recall {info['recall_makro']:.2f}% | F1 {info['f1_makro']:.2f}%"
             return "Belum dijalankan"
 
+        # Memformat ringkasan metrik evaluasi LFW (Akurasi, F1 Makro, Penolakan Asing, EER) per model untuk tabel arsitektur
         def _fmt_lfw(model_key):
             if model_key in lfw_models:
                 info = lfw_models[model_key]
@@ -1376,6 +1424,10 @@ elif menu == "Laporan Evaluasi Skripsi":
                 st.success("Seluruh siswa di `siswa_referensi` memiliki embedding lengkap untuk ketiga model (InsightFace, ArcFace, FaceNet-512).")
 # ============================================================
 # 5. MODUL SIMULASI & DEMO UJI SATUAN (1 FOTO LFW & OKLUSI SISWA)
+# Fungsi: Memungkinkan pengujian diagnostik/demo sidang pada 1 citra secara
+# terpisah tanpa mengubah `log_kehadiran` maupun `log_komparasi_scan`:
+# - Tab 1: Uji 1 citra uji LFW (terlatih vs asing) memakai model SVM tersimpan.
+# - Tab 2: Unggah 1 foto kondisi sekolah untuk inspeksi deteksi oklusi & konsensus.
 # ============================================================
 elif menu == "Simulasi & Demo Uji Satuan":
     st.markdown("""
@@ -1392,6 +1444,7 @@ elif menu == "Simulasi & Demo Uji Satuan":
     eval_lfw_m5 = os.path.join(base_dir_m5, "data", "hasil_evaluasi_lfw.json")
 
     tab_lfw_uji, tab_okl = st.tabs(["Demo 1 Foto Dataset Baseline LFW", "Simulasi Kondisi & Oklusi Siswa (Unggah Foto)"])
+    # Tab 1: Demo uji 1 citra uji LFW (subjek terlatih vs asing) memakai model SVM tersimpan
     with tab_lfw_uji:
         sampel_lfw = daftar_sampel_uji_lfw(lfw_root_m5)
         if not sampel_lfw:
@@ -1424,6 +1477,7 @@ elif menu == "Simulasi & Demo Uji Satuan":
                         else:
                             st.error(out.get("status", "Gagal deteksi."))
 
+    # Tab 2: Simulasi inspeksi deteksi oklusi & konsensus dari 1 foto unggahan tanpa mencatat presensi
     with tab_okl:
         f_uji = st.file_uploader("Unggah foto uji kondisi sekolah (.jpg/.png):", type=["jpg", "jpeg", "png"])
         if f_uji is not None:
@@ -1455,6 +1509,9 @@ elif menu == "Simulasi & Demo Uji Satuan":
 
 # ============================================================
 # 6. MODUL PENGATURAN SISTEM
+# Fungsi: Mengatur model Primary Anchor serta nilai ambang batas Cosine Distance
+# normal (InsightFace, ArcFace, FaceNet-512) dan ambang oklusi adaptif pada
+# sesi Streamlit aktif, beserta tombol reset ke nilai rekomendasi default.
 # ============================================================
 elif menu == "Pengaturan Sistem":
     st.markdown("""

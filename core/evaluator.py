@@ -1,3 +1,15 @@
+"""
+Modul Evaluasi Empiris & Statistik Model AI (core/evaluator.py)
+---------------------------------------------------------------
+Menangani seluruh perhitungan evaluasi BAB IV pada dua jalur terpisah:
+- Jalur 1 (Dataset Baseline LFW): penyiapan 200 subjek, pelatihan Linear SVM per model,
+  kalibrasi ambang EER, pengujian open-set (100 terlatih vs 50 asing), dan uji satuan 1 citra.
+- Jalur 2 (Dataset Siswa SMK): evaluasi berbasis folder multi-kondisi maupun simulasi
+  perturbasi 6 kondisi terkontrol pada 31 foto CSV, termasuk metrik multikelas
+  (Akurasi, Presisi, Recall, F1-Score), Uji Statistik McNemar (Bonferroni), dan
+  Skor Komposit S untuk penentuan rekomendasi model optimal.
+"""
+
 import csv
 import json
 import os
@@ -25,9 +37,11 @@ from core.preprocessor import (
     perbaiki_orientasi_dan_resize,
 )
 
+# Daftar tiga model pengenalan wajah yang dibandingkan secara serentak
 MODELS = ["InsightFace", "ArcFace", "Facenet512"]
 
 
+# Mengunduh dan mempartisi dataset LFW menjadi 200 subjek (100 latih/uji + 50 kalibrasi asing + 50 uji asing)
 def siapkan_dataset_lfw(target_dir="data/lfw_200", seed=42):
     """
     Mengunduh dataset baseline LFW melalui scikit-learn (lfw_home/lfw_funneled)
@@ -133,6 +147,7 @@ def siapkan_dataset_lfw(target_dir="data/lfw_200", seed=42):
     return manifest
 
 
+# Mencari ambang batas optimal (tau_eer) yang menyamakan False Acceptance Rate (FAR) dan False Rejection Rate (FRR)
 def kalibrasi_eer(skor_genuine, skor_impostor):
     """Persamaan (2.5) & (2.6): Mencari titik temu FAR dan FRR (EER)."""
     gen = np.array(skor_genuine, dtype=np.float64)
@@ -152,6 +167,7 @@ def kalibrasi_eer(skor_genuine, skor_impostor):
     return best_tau, round(best_eer, 4)
 
 
+# Menghitung metrik evaluasi multikelas: Akurasi, Presisi Makro, Recall Makro, F1-Score Makro & Mikro (%)
 def hitung_metrik_multikelas(y_true, y_pred):
     """Persamaan (2.7) s.d. (2.9): Akurasi, Presisi, Recall, F1-Score makro & mikro."""
     acc = float(accuracy_score(y_true, y_pred))
@@ -170,6 +186,7 @@ def hitung_metrik_multikelas(y_true, y_pred):
     }
 
 
+# Menjalankan uji signifikansi statistik McNemar berpasangan dengan koreksi kontinuitas dan Bonferroni
 def uji_mcnemar_berpasangan(benar_a, benar_b, jumlah_pasangan=3):
     """Persamaan (2.11): Uji McNemar koreksi kontinuitas + Bonferroni alpha'=0.0167."""
     a_arr = np.array(benar_a, dtype=bool)
@@ -192,6 +209,7 @@ def uji_mcnemar_berpasangan(benar_a, benar_b, jumlah_pasangan=3):
     }
 
 
+# Menghitung skor komposit S = w*F1_norm + (1-w)*(1 - t_norm) untuk menentukan model paling optimal
 def hitung_rekomendasi_komposit(f1_dict, waktu_dict, w_list=(0.7, 0.5, 0.9)):
     """Persamaan (2.10): Skor Komposit S = w*F1_norm + (1-w)*(1 - t_norm)."""
     f1_vals = list(f1_dict.values())
@@ -212,7 +230,13 @@ def hitung_rekomendasi_komposit(f1_dict, waktu_dict, w_list=(0.7, 0.5, 0.9)):
     return hasil
 
 
+# Mengekstrak 3 embedding, status oklusi, dan rerata waktu CPU dari satu file foto untuk keperluan evaluasi
 def _ekstrak_satu_citra(path_foto, app_insight, ulang_waktu=3):
+    """
+    Menjalankan pipeline lengkap pada satu file citra untuk kebutuhan evaluasi:
+    prapemrosesan -> deteksi & pelurusan wajah -> deteksi oklusi -> ekstraksi 3 embedding
+    beserta pengukuran rerata waktu CPU (dengan 1x warm-up run).
+    """
     img_bgr, _ = perbaiki_orientasi_dan_resize(path_foto, is_mirror=False)
     img_bgr = perbaiki_iluminasi_adaptif(img_bgr)
     crop_bgr, _, backend, t_det, valid = deteksi_dan_selaraskan_wajah(img_bgr, app_insight)
@@ -245,7 +269,13 @@ def _ekstrak_satu_citra(path_foto, app_insight, ulang_waktu=3):
     }
 
 
+# Menghitung prediksi kelas teratas dan skor ketidakpastian SVM (1 - probabilitas) untuk open-set LFW
 def _skor_ketidakpastian_svm(clf, vec, pakai_probabilitas):
+    """
+    Menghitung label prediksi teratas dan skor ketidakpastian (1 - probabilitas)
+    dari classifier SVM untuk penolakan open-set (subjek tak terlatih) pada LFW.
+    Nilai skor lebih rendah berarti keyakinan prediksi lebih tinggi.
+    """
     if pakai_probabilitas:
         probs = clf.predict_proba([vec])[0]
         idx = int(np.argmax(probs))
@@ -256,6 +286,7 @@ def _skor_ketidakpastian_svm(clf, vec, pakai_probabilitas):
     return clf.classes_[idx], 1.0 - prob_approx
 
 
+# Menjalankan evaluasi Jalur 1 (LFW): melatih SVM per model, kalibrasi EER, dan menguji penolakan subjek asing
 def jalankan_evaluasi_lfw(
     lfw_root="data/lfw_200",
     app_insight=None,
@@ -263,6 +294,7 @@ def jalankan_evaluasi_lfw(
     model_dir="data/models_lfw",
 ):
     """Jalur 1 (LFW): Latih SVM 100 subjek, kalibrasi EER 50 subjek, uji 50 subjek tak terlatih."""
+    # Fungsi bantu memuat dan mengekstrak seluruh citra wajah dari satu subfolder partisi LFW
     def muat_folder(subpath):
         full = os.path.join(lfw_root, subpath)
         data = []
@@ -351,6 +383,7 @@ def jalankan_evaluasi_lfw(
     return hasil_final
 
 
+# Menjalankan evaluasi Jalur 2 berbasis folder dataset siswa SMK multi-kondisi (data/smk_dataset)
 def jalankan_evaluasi_smk(
     smk_root="data/smk_dataset",
     app_insight=None,
@@ -439,6 +472,7 @@ def jalankan_evaluasi_smk(
     pred_benar_per_model = {}
     f1_makro_map, waktu_total_map = {}, {}
 
+    # Fungsi bantu mencocokkan satu citra uji ke referensi terdekat dengan ambang normal atau adaptif 0.55
     def _prediksi_open_set(item, m, pakai_adaptif=False):
         t_m0 = time.perf_counter()
         best_kode, best_dist = None, float("inf")
@@ -537,6 +571,7 @@ def jalankan_evaluasi_smk(
     return hasil_smk
 
 
+# Membuat 6 variasi kondisi uji terkontrol (normal, redup, backlight, masker, oklusi tangan, sudut miring 15°)
 def _buat_variasi_kondisi_uji(img_bgr, bbox):
     """
     Menghasilkan 6 skenario pengujian terkontrol (stress-testing) dari 1 foto normal nyata:
@@ -600,6 +635,7 @@ def _buat_variasi_kondisi_uji(img_bgr, bbox):
     return variasi
 
 
+# Menjalankan evaluasi Jalur 2A pada foto siswa SMK CSV (normal asli + 5 simulasi kondisi terkontrol)
 def jalankan_evaluasi_smk_csv_simulasi(
     daftar_siswa_csv,
     app_insight=None,
@@ -703,6 +739,7 @@ def jalankan_evaluasi_smk_csv_simulasi(
         tau_eer_map[m] = tau_star
         eer_map[m] = eer_val
 
+    # Fungsi bantu memprediksi identitas satu citra uji simulasi terhadap seluruh embedding referensi siswa
     def _prediksi(item, m, pakai_adaptif=False):
         v_uji = item["vektor"].get(m)
         if not item["terdeteksi"] or v_uji is None:
@@ -795,6 +832,7 @@ def jalankan_evaluasi_smk_csv_simulasi(
         json.dump(hasil_smk, fs, indent=2)
     return hasil_smk
 
+# Mengambil daftar seluruh file sampel uji LFW (100 subjek terlatih dan 50 subjek asing) untuk menu demo
 def daftar_sampel_uji_lfw(lfw_root="data/lfw_200"):
     """Mengambil daftar file uji dari test_genuine_100 (terlatih) & test_unknown_50 (tak terlatih)."""
     sampel = []
@@ -820,6 +858,7 @@ def daftar_sampel_uji_lfw(lfw_root="data/lfw_200"):
     return sampel
 
 
+# Menguji satu citra LFW memakai model SVM terlatih dan ambang EER tersimpan untuk demo satuan
 def uji_satu_citra_lfw(
     img_path,
     app_insight,
