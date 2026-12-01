@@ -192,7 +192,9 @@ pendaftaran dan inspeksi/pengujian, bukan untuk presensi langsung.
 ### Pengujian foto dari CSV
 
 CSV menjadi indeks metadata dan path foto lokal, bukan sumber embedding
-referensi. Saat tombol uji dataset dijalankan, aplikasi:
+referensi. Buka **Data Siswa & Log Kehadiran** > **Pengujian Foto CSV** untuk
+memeriksa daftar dan status pencocokan NISN. Tombol **Uji Semua Foto CSV**
+menjalankan pengujian terhadap embedding siswa yang sudah ada:
 
 1. Memvalidasi kolom `nisn`, `nama_siswa`, `kelas`, `jenis_kelamin`, dan
    `foto_file`, NISN duplikat, serta lokasi foto di dalam direktori dataset.
