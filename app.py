@@ -834,7 +834,7 @@ elif menu == "Laporan Evaluasi Skripsi":
                 )
                 prog_bar.empty()
                 if "rekomendasi_optimal" in res_smk_sim:
-                    st.success(f"Evaluasi selesai! Rekomendasi Model Optimal (w=0,7): **{res_smk_sim['rekomendasi_optimal']}**")
+                    st.rerun()
                 else:
                     st.warning(res_smk_sim.get("status", "Gagal menjalankan evaluasi simulasi SMK."))
 
@@ -880,6 +880,9 @@ elif menu == "Laporan Evaluasi Skripsi":
         if not hasattr(db, "ambil_batch_pengujian_csv_terbaru"):
             import importlib
             db = importlib.reload(db)
+        if not hasattr(evaluator_mod, "hitung_status_pareto"):
+            import importlib
+            evaluator_mod = importlib.reload(evaluator_mod)
         batch_csv_id, batch_csv_tgl, batch_csv_wkt, batch_csv_rows = db.ambil_batch_pengujian_csv_terbaru()
         data_lfw_live = None
         hasil_smk_live = None
@@ -915,6 +918,9 @@ elif menu == "Laporan Evaluasi Skripsi":
         ketahanan_score_map = {}
         ketahanan_detail_map = {}
         komposit_res = None
+        pareto_status_map = {}
+        pareto_f1_map = {}
+        pareto_waktu_map = {}
         sumber_waktu_komposit = ""
 
         if hasil_smk_live and hasil_smk_live.get("agregat"):
@@ -951,20 +957,33 @@ elif menu == "Laporan Evaluasi Skripsi":
                     "F1-Score Makro (%)": f"{rk['F1-Score Makro (%)']:.2f}%",
                 })
 
+            # Hitung ketahanan rata-rata dari 5 kondisi menantang aktual sistem
+            # (untuk masker & oklusi_tangan, ambil mode Adaptif 0.55 agar tidak terhitung ganda dengan Tau EER)
             for m_key in model_keys:
-                sub_sulit = [
-                    rk["Akurasi (%)"]
-                    for rk in per_kond_raw
-                    if rk["Model"] == m_key and not str(rk["Kondisi"]).lower().startswith("normal")
-                ]
+                sub_sulit = []
+                for rk in per_kond_raw:
+                    if rk["Model"] != m_key:
+                        continue
+                    k_low = str(rk["Kondisi"]).lower()
+                    if k_low.startswith("normal"):
+                        continue
+                    if (k_low.startswith("masker") or k_low.startswith("oklusi_tangan")) and "tau eer" in k_low:
+                        continue
+                    sub_sulit.append(rk["Akurasi (%)"])
                 if not sub_sulit:
                     sub_sulit = [rk["Akurasi (%)"] for rk in per_kond_raw if rk["Model"] == m_key]
                 rata_tahan = float(np.mean(sub_sulit)) if sub_sulit else smk_metrics_per_model.get(m_key, {}).get("akurasi", 0.0)
                 ketahanan_score_map[m_key] = round(rata_tahan, 2)
-                ketahanan_detail_map[m_key] = f"Rerata keberhasilan kondisi menantang/oklusi: {rata_tahan:.2f}%"
+                ketahanan_detail_map[m_key] = (
+                    f"Rerata keberhasilan {len(sub_sulit)} kondisi menantang "
+                    f"(redup, backlight, sudut miring, masker & oklusi tangan adaptif 0,55): {rata_tahan:.2f}%"
+                )
 
             komposit_res = hasil_smk_live.get("skor_komposit")
-            sumber_waktu_komposit = "F1-Score Makro & Waktu CPU Evaluasi SMK"
+            pareto_f1_map = {m_k: smk_metrics_per_model[m_k]["f1_makro"] for m_k in model_keys if m_k in smk_metrics_per_model}
+            pareto_waktu_map = {m_k: smk_metrics_per_model[m_k]["waktu_ms"] for m_k in model_keys if m_k in smk_metrics_per_model}
+            pareto_status_map = hasil_smk_live.get("status_pareto") or evaluator_mod.hitung_status_pareto(pareto_f1_map, pareto_waktu_map)
+            sumber_waktu_komposit = "F1-Score Makro & Waktu CPU Evaluasi SMK (Persamaan 2.10)"
 
         elif batch_csv_rows:
             sumber_smk = (
@@ -1089,6 +1108,9 @@ elif menu == "Laporan Evaluasi Skripsi":
                     )
                     sumber_waktu_komposit = "F1 Makro SMK CSV & Rerata Waktu Pemindaian Langsung"
             komposit_res = hitung_rekomendasi_komposit(f1_for_komp, waktu_for_komp, w_list=(0.7, 0.5, 0.9))
+            pareto_f1_map = dict(f1_for_komp)
+            pareto_waktu_map = dict(waktu_for_komp)
+            pareto_status_map = evaluator_mod.hitung_status_pareto(pareto_f1_map, pareto_waktu_map)
 
         # Statistik pemindaian langsung (log_komparasi_scan)
         total_scan = len(df_komp)
@@ -1214,26 +1236,95 @@ elif menu == "Laporan Evaluasi Skripsi":
             st.dataframe(pd.DataFrame(kondisi_rows_table), use_container_width=True, hide_index=True)
 
         # ------------------------------------------------------------
-        # BAGIAN 3: PENENTUAN MODEL PALING OPTIMAL (SKOR KOMPOSIT %)
+        # BAGIAN 3: BIDANG PARETO, SKOR KOMPOSIT (%) & UJI MCNEMAR
         # ------------------------------------------------------------
-        st.markdown("#### 3. Penentuan Model Paling Optimal — Skor Komposit (%)")
+        st.markdown("#### 3. Bidang Pareto & Penentuan Model Paling Optimal — Skor Komposit (%)")
         if komposit_res:
             st.caption(
-                f"Formula $S = w \\times F1_{{\\text{{norm}}}} + (1 - w) \\times (1 - t_{{\\text{{norm}}}})$ "
-                f"dinyatakan dalam persen (0%–100%). Basis perhitungan: **{sumber_waktu_komposit}**."
+                f"Sesuai Subbab 2.2.14 & Persamaan (2.10), model disaring pada **bidang Pareto** "
+                f"($F1_{{\\text{{makro}}}}$ vs Waktu CPU ms), lalu diperingkat menggunakan skor komposit "
+                f"$S = w \\times F1_{{\\text{{norm}}}} + (1 - w) \\times (1 - t_{{\\text{{norm}}}})$ dalam persen (0%–100%). "
+                f"Basis perhitungan: **{sumber_waktu_komposit}**."
             )
             komp_rows = []
+            pareto_chart_rows = []
             for m_key in model_keys:
+                f1_p = pareto_f1_map.get(m_key, smk_metrics_per_model.get(m_key, {}).get("f1_makro", 0.0))
+                t_p = pareto_waktu_map.get(m_key, smk_metrics_per_model.get(m_key, {}).get("waktu_ms", 0.0))
+                st_p = pareto_status_map.get(m_key, "-")
                 komp_rows.append({
                     "Model": model_labels[m_key],
                     "F1-Score SMK (%)": f"{smk_metrics_per_model.get(m_key, {}).get('f1_makro', 0.0):.2f}%",
-                    "F1-Score LFW (%)": f"{lfw_models[m_key]['f1_makro']:.2f}%" if m_key in lfw_models else "-",
+                    "Waktu CPU (ms)": f"{t_p:.2f} ms",
+                    "Status Bidang Pareto": st_p,
                     "Skor Komposit w=0,7 (Utama)": f"{komposit_res.get('w=0.7', {}).get('skor', {}).get(m_key, 0.0) * 100:.2f}%",
                     "Skor Komposit w=0,5 (Seimbang)": f"{komposit_res.get('w=0.5', {}).get('skor', {}).get(m_key, 0.0) * 100:.2f}%",
                     "Skor Komposit w=0,9 (Akurasi)": f"{komposit_res.get('w=0.9', {}).get('skor', {}).get(m_key, 0.0) * 100:.2f}%",
-                    "Status": "Paling Optimal" if m_key == best_optimal_key else "Pembanding",
+                    "Rekomendasi": "Paling Optimal" if m_key == best_optimal_key else "Pembanding",
+                })
+                pareto_chart_rows.append({
+                    "Model": model_labels[m_key],
+                    "Waktu CPU (ms)": round(float(t_p), 2),
+                    "F1-Score Makro (%)": round(float(f1_p), 2),
+                    "Kategori Pareto": "Pareto Optimal" if st_p == "Pareto Optimal" else "Terdominasi",
                 })
             st.dataframe(pd.DataFrame(komp_rows), use_container_width=True, hide_index=True)
+
+            # Grafik Bidang Pareto (F1-Score Makro % terhadap Waktu CPU ms)
+            if pareto_chart_rows and any(r["Waktu CPU (ms)"] > 0 for r in pareto_chart_rows):
+                st.caption("Pemetaan Bidang Pareto (kiri-atas = F1-Score lebih tinggi & waktu CPU lebih cepat):")
+                df_pareto_plot = pd.DataFrame(pareto_chart_rows)
+                st.vega_lite_chart(
+                    df_pareto_plot,
+                    {
+                        "background": "#111827",
+                        "height": 290,
+                        "layer": [
+                            {
+                                "mark": {"type": "point", "filled": True, "size": 220},
+                                "encoding": {
+                                    "x": {
+                                        "field": "Waktu CPU (ms)",
+                                        "type": "quantitative",
+                                        "scale": {"zero": False, "padding": 40},
+                                        "axis": {"titleColor": "#cbd5e1", "labelColor": "#94a3b8", "gridColor": "#1f2937"},
+                                    },
+                                    "y": {
+                                        "field": "F1-Score Makro (%)",
+                                        "type": "quantitative",
+                                        "scale": {"zero": False, "padding": 20},
+                                        "axis": {"titleColor": "#cbd5e1", "labelColor": "#94a3b8", "gridColor": "#1f2937"},
+                                    },
+                                    "color": {
+                                        "field": "Kategori Pareto",
+                                        "type": "nominal",
+                                        "scale": {"domain": ["Pareto Optimal", "Terdominasi"], "range": ["#10b981", "#f59e0b"]},
+                                        "legend": {"titleColor": "#cbd5e1", "labelColor": "#f1f5f9"},
+                                    },
+                                    "tooltip": [
+                                        {"field": "Model", "type": "nominal"},
+                                        {"field": "F1-Score Makro (%)", "type": "quantitative"},
+                                        {"field": "Waktu CPU (ms)", "type": "quantitative"},
+                                        {"field": "Kategori Pareto", "type": "nominal"},
+                                    ],
+                                },
+                            },
+                            {
+                                "mark": {"type": "text", "align": "left", "dx": 10, "dy": -6, "fontSize": 12, "fontWeight": "bold", "color": "#f8fafc"},
+                                "encoding": {
+                                    "x": {"field": "Waktu CPU (ms)", "type": "quantitative"},
+                                    "y": {"field": "F1-Score Makro (%)", "type": "quantitative"},
+                                    "text": {"field": "Model", "type": "nominal"},
+                                },
+                            },
+                        ],
+                    },
+                    use_container_width=True,
+                )
+
+            if hasil_smk_live and hasil_smk_live.get("mcnemar"):
+                st.caption("Ringkasan Uji Signifikansi Statistik McNemar (Persamaan 2.11, koreksi Bonferroni α' = 0,0167):")
+                st.dataframe(pd.DataFrame(hasil_smk_live["mcnemar"]), use_container_width=True, hide_index=True)
 
         # ------------------------------------------------------------
         # BAGIAN 4: RIWAYAT PEMINDAIAN LANGSUNG & DETAIL BATCH CSV
@@ -1325,12 +1416,12 @@ elif menu == "Laporan Evaluasi Skripsi":
 - **Uji Impostor (Bukan Siswa / Open-Set):** Mekanisme *Single Identity Consensus Lock* (lolos jika `Primary Anchor` lolos ambang **atau** minimal `2/3` model sepakat) menolak wajah tak terdaftar dengan jarak kosinus tinggi untuk mencegah kecurangan presensi.
 
 **2. Penetapan Model & Alasan Ilmiah**
-- **Model Utama & Paling Optimal — InsightFace (`buffalo_l` ONNX):** Berjalan pada **ONNX Runtime (CPU)** dengan detektor SCRFD dan backbone ResNet-50 (`w600k`) berbasis *Additive Angular Margin*. Memberikan kombinasi terbaik antara akurasi/F1-Score, ketahanan oklusi & penolakan impostor, serta kecepatan inferensi lokal.
-- **Model Akurasi & Anchor Cadangan — ArcFace (DeepFace):** Berbasis *Additive Angular Margin Loss* ($m = 0{,}5$) pada ruang hipersfer 512-D ternormalisasi L2. Menjadi *fallback anchor* otomatis pada mesin konsensus dan kuat dalam menolak wajah tak dikenal.
-- **Model Alternatif Ringan — FaceNet-512 (DeepFace):** Menggunakan arsitektur **Inception-ResNet-v1** berbasis *Triplet Loss* dengan embedding 512-D dan metrik **Cosine Distance** seragam ($\\tau^* = 0{,}45$). Cepat pada skenario ringan, tetapi lebih sensitif terhadap kalibrasi ambang batas (*false accept* pada wajah asing jika ambang terlalu longgar).
+- **Model Utama & Paling Optimal — InsightFace (Native ONNX / `Buffalo_L`):** Berjalan secara *native* di atas **ONNX Runtime (CPU)** dengan detektor SCRFD-10GF dan backbone **ResNet-50** (WebFace600K) berbasis *Additive Angular Margin Loss*. Memberikan keseimbangan terbaik pada bidang Pareto dan Skor Komposit ($w = 0{,}7$) antara akurasi/F1-Score, ketahanan terhadap variasi visual & oklusi, serta penolakan subjek tak terlatih.
+- **Model Pembanding — ArcFace (Keras / DeepFace):** Menggunakan backbone **ResNet-34** (MS1MV2/CASIA-WebFace) berbasis *Additive Angular Margin Loss* ($m = 0{,}5$) pada ruang hipersfer 512-D ternormalisasi $L_2$. Berperan sebagai *fallback anchor* otomatis pada mesin konsensus dan verifikator pembanding.
+- **Model Pembanding Ringan — FaceNet-512 (DeepFace):** Menggunakan arsitektur **Inception-ResNet-v1** (VGGFace2, input 160 × 160 piksel) berbasis *Triplet Loss* dengan embedding 512-D ternormalisasi $L_2$ dan skala **Cosine Distance** seragam. Unggul dalam kecepatan inferensi CPU pada titik Pareto, tetapi ketahanannya terhadap oklusi berat berada di bawah InsightFace.
         """)
 
-        st.markdown("#### Tabel Perbandingan Karakteristik Arsitektur AI")
+        st.markdown("#### Tabel Perbandingan Karakteristik Arsitektur AI (Sesuai Tabel 2.2 & Tabel 3.6 Naskah)")
 
         # Memformat ringkasan metrik evaluasi siswa SMK (Akurasi, Presisi, Recall, F1) per model untuk tabel arsitektur
         def _fmt_smk_row(model_key):
@@ -1348,52 +1439,82 @@ elif menu == "Laporan Evaluasi Skripsi":
 
         tabel_karakteristik = [
             {
-                "Dimensi Perbandingan": "Arsitektur Backbone",
-                "InsightFace (buffalo_l ONNX)": "ResNet-50 (w600k_r50) + SCRFD",
-                "ArcFace (DeepFace)": "ResNet-50",
-                "FaceNet-512 (DeepFace)": "Inception-ResNet-v1",
+                "Parameter": "Fungsi Kerugian Asal",
+                "FaceNet-512": "Triplet Loss",
+                "ArcFace (Keras)": "Additive Angular Margin Loss",
+                "InsightFace (Native ONNX)": "Additive Angular Margin Loss",
             },
             {
-                "Dimensi Perbandingan": "Framework / Runtime",
-                "InsightFace (buffalo_l ONNX)": "ONNX Runtime (CPUExecutionProvider)",
-                "ArcFace (DeepFace)": "DeepFace (TensorFlow / Keras)",
-                "FaceNet-512 (DeepFace)": "DeepFace (TensorFlow / Keras)",
+                "Parameter": "Arsitektur Jaringan (Backbone)",
+                "FaceNet-512": "Inception-ResNet-v1",
+                "ArcFace (Keras)": "ResNet-34",
+                "InsightFace (Native ONNX)": "ResNet-50 (Buffalo_L)",
             },
             {
-                "Dimensi Perbandingan": "Fungsi Kerugian (Loss Function)",
-                "InsightFace (buffalo_l ONNX)": "Additive Angular Margin (ArcFace)",
-                "ArcFace (DeepFace)": "Additive Angular Margin (m = 0,5)",
-                "FaceNet-512 (DeepFace)": "Triplet Loss",
+                "Parameter": "Data Latih Utama",
+                "FaceNet-512": "VGGFace2",
+                "ArcFace (Keras)": "MS1MV2 / CASIA-WebFace",
+                "InsightFace (Native ONNX)": "WebFace600K",
             },
             {
-                "Dimensi Perbandingan": "Dimensi Vektor & Metrik Jarak",
-                "InsightFace (buffalo_l ONNX)": "512-D L2 | Cosine Distance (0,00–2,00)",
-                "ArcFace (DeepFace)": "512-D L2 | Cosine Distance (0,00–2,00)",
-                "FaceNet-512 (DeepFace)": "512-D L2 | Cosine Distance (0,00–2,00)",
+                "Parameter": "Ukuran Input Citra",
+                "FaceNet-512": "160 × 160 piksel",
+                "ArcFace (Keras)": "112 × 112 piksel",
+                "InsightFace (Native ONNX)": "112 × 112 piksel",
             },
             {
-                "Dimensi Perbandingan": "Ambang Normal (τ*) / Oklusi (τ_oklusi)",
-                "InsightFace (buffalo_l ONNX)": f"{st.session_state['thresh_insight']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
-                "ArcFace (DeepFace)": f"{st.session_state['thresh_arcface']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
-                "FaceNet-512 (DeepFace)": f"{st.session_state['thresh_facenet']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
+                "Parameter": "Dimensi Embedding & Bobot CNN",
+                "FaceNet-512": "512 dimensi (L2), frozen",
+                "ArcFace (Keras)": "512 dimensi (L2), frozen",
+                "InsightFace (Native ONNX)": "512 dimensi (L2), frozen",
             },
             {
-                "Dimensi Perbandingan": "Evaluasi Data Siswa SMK",
-                "InsightFace (buffalo_l ONNX)": _fmt_smk_row("InsightFace"),
-                "ArcFace (DeepFace)": _fmt_smk_row("ArcFace"),
-                "FaceNet-512 (DeepFace)": _fmt_smk_row("Facenet512"),
+                "Parameter": "Mesin Inferensi",
+                "FaceNet-512": "Keras/TensorFlow (CPU)",
+                "ArcFace (Keras)": "Keras/TensorFlow (CPU)",
+                "InsightFace (Native ONNX)": "ONNX Runtime (CPU)",
             },
             {
-                "Dimensi Perbandingan": "Skor Ketahanan (Robustness)",
-                "InsightFace (buffalo_l ONNX)": f"{ketahanan_score_map.get('InsightFace', 0.0):.2f}%" if ketahanan_score_map else "-",
-                "ArcFace (DeepFace)": f"{ketahanan_score_map.get('ArcFace', 0.0):.2f}%" if ketahanan_score_map else "-",
-                "FaceNet-512 (DeepFace)": f"{ketahanan_score_map.get('Facenet512', 0.0):.2f}%" if ketahanan_score_map else "-",
+                "Parameter": "Detektor Wajah",
+                "FaceNet-512": "SCRFD (cadangan MTCNN & Haar)",
+                "ArcFace (Keras)": "SCRFD (cadangan MTCNN & Haar)",
+                "InsightFace (Native ONNX)": "SCRFD bawaan Buffalo_L",
             },
             {
-                "Dimensi Perbandingan": "Hasil Evaluasi LFW (SVM 200 Subjek)",
-                "InsightFace (buffalo_l ONNX)": _fmt_lfw("InsightFace"),
-                "ArcFace (DeepFace)": _fmt_lfw("ArcFace"),
-                "FaceNet-512 (DeepFace)": _fmt_lfw("Facenet512"),
+                "Parameter": "Skema Evaluasi & Metrik Jarak",
+                "FaceNet-512": "SVM (LFW) & Kosinus one-shot (SMK)",
+                "ArcFace (Keras)": "SVM (LFW) & Kosinus one-shot (SMK)",
+                "InsightFace (Native ONNX)": "SVM (LFW) & Kosinus one-shot (SMK)",
+            },
+            {
+                "Parameter": "Ambang Normal (τ*) / Oklusi (τ_oklusi)",
+                "FaceNet-512": f"{st.session_state['thresh_facenet']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
+                "ArcFace (Keras)": f"{st.session_state['thresh_arcface']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
+                "InsightFace (Native ONNX)": f"{st.session_state['thresh_insight']:.2f} / {st.session_state['thresh_oklusi']:.2f}",
+            },
+            {
+                "Parameter": "Evaluasi Data Siswa SMK",
+                "FaceNet-512": _fmt_smk_row("Facenet512"),
+                "ArcFace (Keras)": _fmt_smk_row("ArcFace"),
+                "InsightFace (Native ONNX)": _fmt_smk_row("InsightFace"),
+            },
+            {
+                "Parameter": "Skor Ketahanan (Robustness)",
+                "FaceNet-512": f"{ketahanan_score_map.get('Facenet512', 0.0):.2f}%" if ketahanan_score_map else "-",
+                "ArcFace (Keras)": f"{ketahanan_score_map.get('ArcFace', 0.0):.2f}%" if ketahanan_score_map else "-",
+                "InsightFace (Native ONNX)": f"{ketahanan_score_map.get('InsightFace', 0.0):.2f}%" if ketahanan_score_map else "-",
+            },
+            {
+                "Parameter": "Status Bidang Pareto",
+                "FaceNet-512": pareto_status_map.get("Facenet512", "-"),
+                "ArcFace (Keras)": pareto_status_map.get("ArcFace", "-"),
+                "InsightFace (Native ONNX)": pareto_status_map.get("InsightFace", "-"),
+            },
+            {
+                "Parameter": "Hasil Evaluasi LFW (SVM 200 Subjek)",
+                "FaceNet-512": _fmt_lfw("Facenet512"),
+                "ArcFace (Keras)": _fmt_lfw("ArcFace"),
+                "InsightFace (Native ONNX)": _fmt_lfw("InsightFace"),
             },
         ]
         st.dataframe(pd.DataFrame(tabel_karakteristik), use_container_width=True, hide_index=True)

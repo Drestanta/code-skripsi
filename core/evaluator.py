@@ -209,6 +209,32 @@ def uji_mcnemar_berpasangan(benar_a, benar_b, jumlah_pasangan=3):
     }
 
 
+# Menyaring model pada bidang Pareto (memaksimalkan F1-Score Makro dan meminimalkan waktu CPU)
+def hitung_status_pareto(f1_dict, waktu_dict):
+    """
+    Menentukan status dominansi bidang Pareto (Subbab 2.2.14 & 3.9):
+    Model B dinyatakan 'Terdominasi' apabila ada Model A dengan F1_A >= F1_B dan
+    waktu_A <= waktu_B (minimal satu ketat). Model yang tidak terdominasi berstatus 'Pareto Optimal'.
+    """
+    status = {}
+    for m_b in MODELS:
+        f1_b = float(f1_dict.get(m_b, 0.0))
+        t_b = float(waktu_dict.get(m_b, float("inf")))
+        didominasi_oleh = []
+        for m_a in MODELS:
+            if m_a == m_b:
+                continue
+            f1_a = float(f1_dict.get(m_a, 0.0))
+            t_a = float(waktu_dict.get(m_a, float("inf")))
+            if (f1_a >= f1_b and t_a <= t_b) and (f1_a > f1_b or t_a < t_b):
+                didominasi_oleh.append(m_a)
+        if didominasi_oleh:
+            status[m_b] = f"Terdominasi ({', '.join(didominasi_oleh)})"
+        else:
+            status[m_b] = "Pareto Optimal"
+    return status
+
+
 # Menghitung skor komposit S = w*F1_norm + (1-w)*(1 - t_norm) untuk menentukan model paling optimal
 def hitung_rekomendasi_komposit(f1_dict, waktu_dict, w_list=(0.7, 0.5, 0.9)):
     """Persamaan (2.10): Skor Komposit S = w*F1_norm + (1-w)*(1 - t_norm)."""
@@ -555,11 +581,13 @@ def jalankan_evaluasi_smk(
         mcnemar_list.append({"Pasangan": f"{a} vs {b}", **res_mc})
 
     rekomendasi = hitung_rekomendasi_komposit(f1_makro_map, waktu_total_map, w_list=(0.7, 0.5, 0.9))
+    status_pareto = hitung_status_pareto(f1_makro_map, waktu_total_map)
 
     hasil_smk = {
         "rekomendasi_optimal": rekomendasi["w=0.7"]["terbaik"],
         "metode_evaluasi": "Dataset Folder SMK Multi-Kondisi (data/smk_dataset)",
         "jumlah_sampel_uji": len(uji_set),
+        "status_pareto": status_pareto,
         "skor_komposit": rekomendasi,
         "agregat": agregat_list,
         "per_kondisi": per_kondisi_list,
@@ -813,6 +841,7 @@ def jalankan_evaluasi_smk_csv_simulasi(
         mcnemar_list.append({"Pasangan": f"{a} vs {b}", **res_mc})
 
     rekomendasi = hitung_rekomendasi_komposit(f1_makro_map, waktu_total_map, w_list=(0.7, 0.5, 0.9))
+    status_pareto = hitung_status_pareto(f1_makro_map, waktu_total_map)
 
     hasil_smk = {
         "rekomendasi_optimal": rekomendasi["w=0.7"]["terbaik"],
@@ -822,6 +851,7 @@ def jalankan_evaluasi_smk_csv_simulasi(
         ),
         "jumlah_siswa": len(siswa_valid),
         "jumlah_sampel_uji": len(uji_items),
+        "status_pareto": status_pareto,
         "skor_komposit": rekomendasi,
         "agregat": agregat_list,
         "per_kondisi": per_kondisi_list,
